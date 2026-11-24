@@ -1,0 +1,7 @@
+{
+  "name": "pong",
+  "private": true,
+  "type": "module",
+  "bin": { "pong": "./pong.ts" },
+  "scripts": { "test": "bun test" }
+}

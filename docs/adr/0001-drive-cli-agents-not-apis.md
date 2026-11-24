@@ -3,7 +3,7 @@
 **Status:** Accepted  
 **Date:** 2026-11-24
 
-Each Turn runs `claude -p` or `gemini -p` as a separate process inside the Run's worktree (see ADR 0002), with permissions auto-approved. We don't call the Anthropic and Gemini APIs directly. Implement and Test need Peers that can edit files and run commands, and the CLIs already do that well, so the tool itself only has to take turns, commit, and judge Consensus.
+Each Turn runs `claude -p` or Antigravity's `agy --print` (for the Gemini Peer) as a separate process inside the Run's worktree (see ADR 0002), with permissions auto-approved. We don't call the Anthropic and Gemini APIs directly. Implement and Test need Peers that can edit files and run commands, and the CLIs already do that well, so the tool itself only has to take turns, commit, and judge Consensus.
 
 ## Considered Options
 
@@ -17,3 +17,4 @@ Each Turn runs `claude -p` or `gemini -p` as a separate process inside the Run's
 - With auto-approve, Peers can run any shell command on the host, including in the user's own checkout. v1 accepts that risk, shows a warning at startup, and checks before and after every Turn for changes to the user's checkout. If a change is detected, Pong pauses with an Escalation listing the changed files and never auto-reverts the user's checkout. Concurrent edits in the main checkout will trip this v1 guard; running inside a container is the planned fix.
 - Each CLI auto-loads its own instruction file (`CLAUDE.md` or `GEMINI.md`). So that both Peers work under the same rules, Pong gathers the root project instruction files (`CLAUDE.md`, `GEMINI.md`, `AGENTS.md`) and includes the ones the active CLI doesn't already auto-load in the Turn input. Pong's orchestration rules (for example, not committing or pushing) explicitly override conflicting project instructions.
 - Token usage and cost belong to each CLI's account, not to this tool.
+- Both Peers sign in with OAuth, never API keys. Google stopped supporting the Gemini CLI's personal OAuth login ("no longer supported for Gemini Code Assist for individuals"), so the Gemini Peer runs through `agy`, which uses the user's Google sign-in. `agy` takes the prompt only as an argument, not on stdin.

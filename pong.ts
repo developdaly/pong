@@ -172,7 +172,7 @@ class Run {
       test: `Make sure every acceptance criterion in the Spec is covered by an automated test that runs under the Check (\`${check}\`). Add the missing tests, run the Check yourself, and fix what fails. Before this Phase can end, Pong runs the Check itself and it must pass. Do not edit \`.pong/spec.md\` or \`.pong/plan.md\`.`,
     };
     // Each CLI auto-loads its own file; pass the rest so both Peers see the same rules (ADR 0001).
-    const autoLoaded = peer === "claude" ? "CLAUDE.md" : "GEMINI.md";
+    const autoLoaded = peer === "claude" ? "CLAUDE.md" : ""; // which files agy auto-loads isn't documented; send it all three
     const instructions = ["CLAUDE.md", "GEMINI.md", "AGENTS.md"]
       .filter((f) => f !== autoLoaded && this.read(f))
       .map((f) => `## ${f}\n\n${this.read(f)}`)
@@ -220,9 +220,12 @@ APPROVE means this Phase's work is done as it stands now. Write nothing after th
       ? ["sh", "-c", override]
       : peer === "claude"
         ? ["claude", "-p", "--dangerously-skip-permissions", "--model", this.opts.claudeModel]
-        : ["gemini", "-p", "Follow the instructions given on stdin.", "--yolo", "--skip-trust", ...(this.opts.geminiModel ? ["-m", this.opts.geminiModel] : [])];
+        : // Gemini runs through Antigravity's `agy` (Google sign-in), which takes the prompt only as an argument.
+          // shortcut: macOS caps arguments at ~1 MB; prompts here stay far below that (diffs are cut at 30k).
+          ["agy", "--dangerously-skip-permissions", ...(this.opts.geminiModel ? ["--model", this.opts.geminiModel] : []), `--print=${prompt}`];
+    const viaArg = !override && peer === "gemini";
     const proc = Bun.spawn(cmd, { cwd: this.wt, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
-    proc.stdin.write(prompt);
+    proc.stdin.write(viaArg ? "" : prompt);
     proc.stdin.end();
     let timedOut = false;
     const timer = setTimeout(() => ((timedOut = true), proc.kill()), this.opts.timeoutMs);
@@ -441,7 +444,9 @@ const USAGE = `Usage, from inside a git project:
   pong --resume <slug>
   pong --abort <slug>
 
-Set CLAUDE_CONFIG_DIR to pick which Claude account the claude Peer uses.`;
+Both Peers use your existing sign-ins, no API keys: claude (Claude login) and agy (Antigravity, Google login).
+Set CLAUDE_CONFIG_DIR to pick which Claude account the claude Peer uses.
+--gemini-model takes a name from \`agy models\`; leave it out to use agy's default.`;
 
 async function main() {
   const { values: v, positionals } = parseArgs({

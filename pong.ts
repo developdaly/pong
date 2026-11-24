@@ -3,7 +3,7 @@
 // Vocabulary: see GLOSSARY.md. Decisions: docs/adr/.
 import { parseArgs } from "node:util";
 import { createHash } from "node:crypto";
-import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
@@ -439,7 +439,38 @@ ${PHASES.map((p) => `| ${p} | ${this.st.turnsPerPhase[p] ?? 0} |`).join("\n")}
 
 // ---------- entry ----------
 
-const USAGE = `Usage, from inside a git project:
+// The project's repo, with at least one commit. With mayCreate, a folder with no usable repo gets one,
+// and its current files (after the user says yes) become the first commit, the base every Run starts from.
+async function ensureRepo(cwd: string, mayCreate: boolean): Promise<string> {
+  const found = Bun.spawnSync(["git", "-C", cwd, "rev-parse", "--show-toplevel"], { stdout: "pipe", stderr: "pipe" });
+  let root: string | null = found.exitCode === 0 ? realpathSync(found.stdout.toString().trim()) : null;
+  const hasCommit = (r: string) => Bun.spawnSync(["git", "-C", r, "rev-parse", "--verify", "-q", "HEAD"]).exitCode === 0;
+  if (root && hasCommit(root)) return root;
+  if (!mayCreate) throw new Error("No git repo with commits here, so there is no Run to resume or abort");
+  // A commit-less repo around this folder (for example a home folder under git) isn't this project's repo.
+  if (root && root !== cwd) root = null;
+  const created = !root;
+  if (created) {
+    git(cwd, "init", "-q");
+    root = cwd;
+  }
+  const files = lines(git(root!, "status", "--porcelain", "-uall"));
+  console.log(c.yellow(created ? `No git repo here, so Pong created one in ${root}.` : `${root} is a git repo with no commits yet.`));
+  if (files.length) {
+    console.log(`These ${files.length} file(s) will become the first commit (the Peers will see all of them):`);
+    console.log(files.slice(0, 20).map((l) => `  ${l.slice(3)}`).join("\n") + (files.length > 20 ? `\n  … and ${files.length - 20} more` : ""));
+    if (!(await ask("Commit them as the starting point? [y/N] ")).toLowerCase().startsWith("y")) {
+      if (created) rmSync(join(cwd, ".git"), { recursive: true, force: true }); // leave the folder as we found it
+      throw new Error("Stopped: nothing committed");
+    }
+  }
+  const hasIdentity = Bun.spawnSync(["git", "-C", root!, "config", "user.email"]).exitCode === 0;
+  git(root!, "add", "-A");
+  git(root!, ...(hasIdentity ? [] : ["-c", "user.name=Pong", "-c", "user.email=pong@localhost"]), "commit", "-q", "--no-verify", "--allow-empty", "-m", "Initial commit");
+  return root!;
+}
+
+const USAGE = `Usage, from your project's folder (Pong creates a git repo there if it has none):
   pong "<Brief>" [--gate] [--max-turns 8] [--turn-timeout 20] [--copy <file>]... [--claude-model opus] [--gemini-model <model>]
   pong --resume <slug>
   pong --abort <slug>
@@ -474,8 +505,7 @@ async function main() {
   };
   if (!(opts.maxTurns >= 2) || !(opts.timeoutMs > 0)) throw new Error("--max-turns must be ≥ 2 and --turn-timeout > 0 (minutes)");
 
-  const root = realpathSync(git(process.cwd(), "rev-parse", "--show-toplevel"));
-  git(root, "rev-parse", "--verify", "-q", "HEAD"); // throws on a repo with no commits
+  const root = await ensureRepo(realpathSync(process.cwd()), !(v.resume ?? v.abort));
   const runsRoot = join(homedir(), "pong-runs", `${basename(root)}-${createHash("sha1").update(root).digest("hex").slice(0, 8)}`);
 
   const existing = v.resume ?? v.abort;

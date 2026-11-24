@@ -3,7 +3,7 @@
 **Status:** Accepted  
 **Date:** 2026-11-24
 
-Pong is used mostly inside existing projects (which must be a git repo with at least one commit), and it commits after every Turn and rolls back after a failed one. Doing that in the user's own checkout would risk losing their uncommitted work. So each Run gets a branch `pong/<slug>`, cut from the current commit, and checked out as a worktree at `~/pong-runs/<repo>-<hash>/<slug>` (where `<hash>` is a short hash of the repo path to prevent basename collisions). Every git command is pinned to that worktree.
+Pong is used mostly inside existing projects. A Run needs a git repo with at least one commit, so if the folder has none, Pong runs `git init` there and, once the user agrees, commits the folder's current files as the starting point. A repo with no commits that surrounds the folder, such as a home folder kept under git, doesn't count as the project's repo. Pong it commits after every Turn and rolls back after a failed one. Doing that in the user's own checkout would risk losing their uncommitted work. So each Run gets a branch `pong/<slug>`, cut from the current commit, and checked out as a worktree at `~/pong-runs/<repo>-<hash>/<slug>` (where `<hash>` is a short hash of the repo path to prevent basename collisions). Every git command is pinned to that worktree.
 
 Before each Turn, Pong records the worktree's current `HEAD` as `base_sha`. At Turn end, Pong detects edits by comparing both the working tree and `HEAD` against `base_sha` (so Peer-initiated `git commit`s can't mask edits or trigger false Consensus). A failed Turn is rolled back with `git reset --hard <base_sha>` followed by `git clean -fd`, removing new untracked files without wiping gitignored Setup dependencies or `--copy` files.
 

@@ -479,13 +479,13 @@ async function ensureRepo(cwd: string, mayCreate: boolean): Promise<string> {
 }
 
 const USAGE = `Usage, from your project's folder (Pong creates a git repo there if it has none):
-  pong "<Brief>" [--gate] [--max-turns 8] [--turn-timeout 20] [--copy <file>]... [--claude-model opus] [--claude-config-dir <dir>] [--gemini-model <model>]
+  pong "<Brief>" [--gate] [--max-turns 8] [--turn-timeout 20] [--copy <file>]... [--claude-model claude-opus-5-5] [--claude-config-dir <dir>] [--gemini-model gemini-4-neon-high]
   pong --resume <slug>
   pong --abort <slug>
 
 Both Peers use your existing sign-ins, no API keys: claude (Claude login) and agy (Antigravity, Google login).
 The claude Peer signs in from --claude-config-dir, else $CLAUDE_CONFIG_DIR, else ~/.claude-personal.
---gemini-model takes a name from \`agy models\`; leave it out to use agy's default.`;
+--gemini-model takes a name from \`agy models\`; the default is Gemini 4 Neon (High).`;
 
 async function main() {
   const { values: v, positionals } = parseArgs({
@@ -495,9 +495,9 @@ async function main() {
       "max-turns": { type: "string", default: "8" },
       "turn-timeout": { type: "string", default: "20" },
       copy: { type: "string", multiple: true, default: [] },
-      "claude-model": { type: "string", default: "opus" },
+      "claude-model": { type: "string", default: "claude-opus-5-5" },
       "claude-config-dir": { type: "string", default: claudeConfigDir() },
-      "gemini-model": { type: "string" },
+      "gemini-model": { type: "string", default: "gemini-4-neon-high" },
       resume: { type: "string" },
       abort: { type: "string" },
       help: { type: "boolean", short: "h" },

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { isConsensus, isDeliverable, parseVerdict, planCommands, slugify } from "./pong";
+import { claudeConfigDir, isConsensus, isDeliverable, parseVerdict, planCommands, slugify } from "./pong";
 
 test("parseVerdict reads the last line, note above it", () => {
   expect(parseVerdict("Fixed the header.\n\nVERDICT: APPROVE\n\n")).toEqual({ verdict: "APPROVE", reason: "", note: "Fixed the header." });
@@ -35,4 +35,10 @@ test("slugify and deliverable filter", () => {
   expect(isDeliverable(".pong/spec.md")).toBe(true);
   expect(isDeliverable(".pong/turns/001-spec-claude.md")).toBe(false);
   expect(isDeliverable(".pong/state.json")).toBe(false);
+});
+
+test("claude Peer signs in from CLAUDE_CONFIG_DIR, else the personal login", () => {
+  expect(claudeConfigDir({ CLAUDE_CONFIG_DIR: "/x/.claude-work" }, "/h")).toBe("/x/.claude-work");
+  expect(claudeConfigDir({}, "/h")).toBe("/h/.claude-personal");
+  expect(claudeConfigDir({ CLAUDE_CONFIG_DIR: "" }, "/h")).toBe("/h/.claude-personal");
 });

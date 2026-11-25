@@ -50,6 +50,12 @@ export function slugify(brief: string, now = new Date()): string {
   return `${(words || "run").slice(0, 40).replace(/-+$/, "")}-${stamp}`;
 }
 
+// Which Claude login the claude Peer uses. The user's own shell picks an account through aliases that set
+// CLAUDE_CONFIG_DIR, which a spawned `claude` never sees, so the default ~/.claude login (expired) was used.
+export function claudeConfigDir(env: Record<string, string | undefined> = process.env, home = homedir()): string {
+  return env.CLAUDE_CONFIG_DIR || join(home, ".claude-personal");
+}
+
 export function isDeliverable(file: string): boolean {
   return !!file && !META.some((m) => file === m || file.startsWith(m));
 }
@@ -113,6 +119,7 @@ interface Opts {
   maxTurns: number;
   timeoutMs: number;
   claudeModel: string;
+  claudeConfigDir: string;
   geminiModel?: string;
 }
 
@@ -224,7 +231,8 @@ APPROVE means this Phase's work is done as it stands now. Write nothing after th
           // shortcut: macOS caps arguments at ~1 MB; prompts here stay far below that (diffs are cut at 30k).
           ["agy", "--dangerously-skip-permissions", ...(this.opts.geminiModel ? ["--model", this.opts.geminiModel] : []), `--print=${prompt}`];
     const viaArg = !override && peer === "gemini";
-    const proc = Bun.spawn(cmd, { cwd: this.wt, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+    const env = peer === "claude" ? { ...process.env, CLAUDE_CONFIG_DIR: this.opts.claudeConfigDir } : process.env;
+    const proc = Bun.spawn(cmd, { cwd: this.wt, env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
     proc.stdin.write(viaArg ? "" : prompt);
     proc.stdin.end();
     let timedOut = false;
@@ -471,13 +479,13 @@ async function ensureRepo(cwd: string, mayCreate: boolean): Promise<string> {
 }
 
 const USAGE = `Usage, from your project's folder (Pong creates a git repo there if it has none):
-  pong "<Brief>" [--gate] [--max-turns 8] [--turn-timeout 20] [--copy <file>]... [--claude-model opus] [--gemini-model <model>]
+  pong "<Brief>" [--gate] [--max-turns 8] [--turn-timeout 20] [--copy <file>]... [--claude-model claude-opus-5-5] [--claude-config-dir <dir>] [--gemini-model gemini-4-neon-high]
   pong --resume <slug>
   pong --abort <slug>
 
 Both Peers use your existing sign-ins, no API keys: claude (Claude login) and agy (Antigravity, Google login).
-Set CLAUDE_CONFIG_DIR to pick which Claude account the claude Peer uses.
---gemini-model takes a name from \`agy models\`; leave it out to use agy's default.`;
+The claude Peer signs in from --claude-config-dir, else $CLAUDE_CONFIG_DIR, else ~/.claude-personal.
+--gemini-model takes a name from \`agy models\`; the default is Gemini 4 Neon (High).`;
 
 async function main() {
   const { values: v, positionals } = parseArgs({
@@ -487,8 +495,9 @@ async function main() {
       "max-turns": { type: "string", default: "8" },
       "turn-timeout": { type: "string", default: "20" },
       copy: { type: "string", multiple: true, default: [] },
-      "claude-model": { type: "string", default: "opus" },
-      "gemini-model": { type: "string" },
+      "claude-model": { type: "string", default: "claude-opus-5-5" },
+      "claude-config-dir": { type: "string", default: claudeConfigDir() },
+      "gemini-model": { type: "string", default: "gemini-4-neon-high" },
       resume: { type: "string" },
       abort: { type: "string" },
       help: { type: "boolean", short: "h" },
@@ -501,6 +510,7 @@ async function main() {
     maxTurns: Number(v["max-turns"]),
     timeoutMs: Number(v["turn-timeout"]) * 60_000,
     claudeModel: v["claude-model"]!,
+    claudeConfigDir: v["claude-config-dir"]!,
     geminiModel: v["gemini-model"],
   };
   if (!(opts.maxTurns >= 2) || !(opts.timeoutMs > 0)) throw new Error("--max-turns must be ≥ 2 and --turn-timeout > 0 (minutes)");

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { claudeConfigDir, isConsensus, isDeliverable, parseVerdict, planCommands, slugify } from "./pong";
+import { absPath, claudeConfigDir, isConsensus, isDeliverable, parseVerdict, peerCommand, planCommands, resumePeers, slugify } from "./pong";
 
 test("parseVerdict reads the last line, note above it", () => {
   expect(parseVerdict("Fixed the header.\n\nVERDICT: APPROVE\n\n")).toEqual({ verdict: "APPROVE", reason: "", note: "Fixed the header." });
@@ -37,8 +37,53 @@ test("slugify and deliverable filter", () => {
   expect(isDeliverable(".pong/state.json")).toBe(false);
 });
 
-test("claude Peer signs in from CLAUDE_CONFIG_DIR, else the personal login", () => {
-  expect(claudeConfigDir({ CLAUDE_CONFIG_DIR: "/x/.claude-work" }, "/h")).toBe("/x/.claude-work");
-  expect(claudeConfigDir({}, "/h")).toBe("/h/.claude-personal");
-  expect(claudeConfigDir({ CLAUDE_CONFIG_DIR: "" }, "/h")).toBe("/h/.claude-personal");
+test("claude Peer login: flag, then $CLAUDE_CONFIG_DIR, then ~/.claude-personal if it exists", () => {
+  const all = () => true;
+  expect(claudeConfigDir("/x/.claude-work", { CLAUDE_CONFIG_DIR: "/y" }, "/h", all)).toBe("/x/.claude-work"); // flag wins
+  expect(claudeConfigDir(undefined, { CLAUDE_CONFIG_DIR: "/y" }, "/h", all)).toBe("/y");
+  expect(claudeConfigDir(undefined, {}, "/h", all)).toBe("/h/.claude-personal");
+  expect(claudeConfigDir(undefined, { CLAUDE_CONFIG_DIR: "" }, "/h", all)).toBe("/h/.claude-personal");
+  expect(claudeConfigDir("~/.claude-work", {}, "/h", all)).toBe("/h/.claude-work"); // unexpanded ~ from --opt=~/x
+  expect(claudeConfigDir(undefined, {}, "/h", () => false)).toBeUndefined(); // no personal login: claude's own default
+  expect(() => claudeConfigDir("/missing", {}, "/h", () => false)).toThrow("/missing doesn't exist (from --claude-config-dir)");
+  expect(() => claudeConfigDir(undefined, { CLAUDE_CONFIG_DIR: "/gone" }, "/h", () => false)).toThrow("$CLAUDE_CONFIG_DIR");
+});
+
+test("absPath expands ~ and resolves relative paths against the start folder", () => {
+  expect(absPath("~", "/h", "/w")).toBe("/h");
+  expect(absPath("~/a", "/h", "/w")).toBe("/h/a");
+  expect(absPath("../cfg", "/h", "/w/p")).toBe("/w/cfg");
+  expect(absPath("~x/a", "/h", "/w")).toBe("/w/~x/a"); // ~user isn't expanded
+});
+
+test("peerCommand: claude gets the login and model, gemini doesn't get the login", () => {
+  const o = { claudeModel: "claude-opus-5-5", claudeConfigDir: "/h/.claude-personal", geminiModel: "gemini-4-neon-high" };
+  const env = { PATH: "/bin", CLAUDE_CONFIG_DIR: "/parent" };
+  const cl = peerCommand("claude", o, "hi", env);
+  expect(cl.cmd).toEqual(["claude", "-p", "--dangerously-skip-permissions", "--model", "claude-opus-5-5"]);
+  expect(cl.env.CLAUDE_CONFIG_DIR).toBe("/h/.claude-personal");
+  expect(cl.viaArg).toBe(false);
+  const ge = peerCommand("gemini", o, "hi", env);
+  expect(ge.cmd).toEqual(["agy", "--dangerously-skip-permissions", "--model", "gemini-4-neon-high", "--print=hi"]);
+  expect(ge.env.CLAUDE_CONFIG_DIR).toBe("/parent");
+  expect(ge.viaArg).toBe(true);
+  expect(peerCommand("gemini", { ...o, geminiModel: "" }, "hi", env).cmd).toEqual(["agy", "--dangerously-skip-permissions", "--print=hi"]);
+  expect(peerCommand("claude", { ...o, claudeConfigDir: undefined }, "hi", { PATH: "/bin" }).env.CLAUDE_CONFIG_DIR).toBeUndefined();
+  const seam = peerCommand("claude", o, "hi", { PONG_CLAUDE_CMD: "echo x" });
+  expect(seam).toMatchObject({ cmd: ["sh", "-c", "echo x"], viaArg: false });
+  expect(seam.env.CLAUDE_CONFIG_DIR).toBe("/h/.claude-personal");
+});
+
+test("the spawned claude process really sees the login folder", () => {
+  const { cmd, env } = peerCommand("claude", { claudeModel: "m", claudeConfigDir: "/h/.claude-x" }, "", { ...process.env, PONG_CLAUDE_CMD: 'printf %s "$CLAUDE_CONFIG_DIR"' });
+  const r = Bun.spawnSync(cmd, { env, stdout: "pipe" });
+  expect(r.stdout.toString()).toBe("/h/.claude-x");
+});
+
+test("resumePeers keeps the Run's login and models unless a flag was passed", () => {
+  const saved = { claudeModel: "old", claudeConfigDir: "/h/.claude-work", geminiModel: "g-old" };
+  const now = { claudeModel: "new", claudeConfigDir: "/h/.claude-personal", geminiModel: "g-new" };
+  expect(resumePeers(saved, now, {})).toEqual(saved);
+  expect(resumePeers(saved, now, { claudeConfigDir: true })).toEqual({ ...saved, claudeConfigDir: "/h/.claude-personal" });
+  expect(resumePeers(undefined, now, {})).toEqual(now); // a Run from before Pong saved these
 });

@@ -1,0 +1,3 @@
+# shortcut: Bun 1.3.10 has no test-path ignore option, so root names Pong's only test file; switch to an ignore pattern once Bun supports one, or list new root test files here.
+[test]
+root = "pong.test.ts"

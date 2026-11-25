@@ -1,0 +1,5 @@
+{
+  "name": "pong-local",
+  "owner": { "name": "Patrick Daly" },
+  "plugins": [{ "name": "pong-band", "source": "./" }]
+}

@@ -14,6 +14,8 @@ export type Peer = "claude" | "gemini";
 export type Verdict = "APPROVE" | "CONTINUE" | "ESCALATE";
 
 // Turn logs and metadata: never count as deliverable edits.
+// Commits must be authored by a GitHub account linked to Vercel, or Vercel refuses to deploy them
+const AUTHOR = ["-c", "user.name=Patrick Daly", "-c", "user.email=167528+developdaly@users.noreply.github.com"];
 const META = [".pong/state.json", ".pong/transcript.md", ".pong/turns/"];
 // Only the user writes these; anything a Peer does to them is put back.
 const PROTECTED = [".pong/brief.md", ".pong/rulings.md"];
@@ -150,7 +152,7 @@ class Run {
     git(this.wt, "add", "-A");
     git(this.wt, "add", "-f", ".pong");
     if (this.st.copies.length) git(this.wt, "reset", "-q", "--", ...this.st.copies); // never commit --copy files
-    git(this.wt, "-c", "user.name=Pong", "-c", "user.email=pong@localhost", "commit", "-q", "--no-verify", "--allow-empty", "-m", msg);
+    git(this.wt, ...AUTHOR, "commit", "-q", "--no-verify", "--allow-empty", "-m", msg);
   }
 
   deliverableEdits(base: string): string[] {
@@ -437,7 +439,7 @@ ${PHASES.map((p) => `| ${p} | ${this.st.turnsPerPhase[p] ?? 0} |`).join("\n")}
     this.commit(`pong: run ${aborted ? "aborted" : "complete"}`);
     cpSync(this.p(".pong"), record, { recursive: true });
     git(this.wt, "rm", "-r", "-q", "--cached", ".pong");
-    git(this.wt, "-c", "user.name=Pong", "-c", "user.email=pong@localhost", "commit", "-q", "--no-verify", "-m", "pong: remove .pong before handoff");
+    git(this.wt, ...AUTHOR, "commit", "-q", "--no-verify", "-m", "pong: remove .pong before handoff");
     this.assertWorktree();
     git(this.root, "worktree", "remove", "--force", this.wt);
     console.log(`\n${summary}`);
@@ -474,7 +476,7 @@ async function ensureRepo(cwd: string, mayCreate: boolean): Promise<string> {
   }
   const hasIdentity = Bun.spawnSync(["git", "-C", root!, "config", "user.email"]).exitCode === 0;
   git(root!, "add", "-A");
-  git(root!, ...(hasIdentity ? [] : ["-c", "user.name=Pong", "-c", "user.email=pong@localhost"]), "commit", "-q", "--no-verify", "--allow-empty", "-m", "Initial commit");
+  git(root!, ...(hasIdentity ? [] : AUTHOR), "commit", "-q", "--no-verify", "--allow-empty", "-m", "Initial commit");
   return root!;
 }
 

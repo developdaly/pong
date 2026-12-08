@@ -78,18 +78,21 @@ export function claudeConfigDir(
 }
 
 export interface PeerOpts {
-  claudeModel: string;
+  claudeModel: string; // Spec, Plan and Test
+  claudeImplementModel?: string; // Implement; absent (Runs from before this field): claudeModel
+  claudeEffort?: string; // "" or absent: the login's own effortLevel setting
   claudeConfigDir?: string;
   geminiModel?: string; // "" or undefined: agy's own default
 }
 
 // The command and environment that start a Peer. PONG_<PEER>_CMD is a test seam: a shell command standing in for the CLI.
-export function peerCommand(peer: Peer, o: PeerOpts, prompt: string, env: Record<string, string | undefined> = process.env) {
+export function peerCommand(peer: Peer, phase: Phase, o: PeerOpts, prompt: string, env: Record<string, string | undefined> = process.env) {
   const override = env[`PONG_${peer.toUpperCase()}_CMD`];
   const cmd = override
     ? ["sh", "-c", override]
     : peer === "claude"
-      ? ["claude", "-p", "--dangerously-skip-permissions", "--model", o.claudeModel]
+      ? ["claude", "-p", "--dangerously-skip-permissions", "--model", (phase === "implement" && o.claudeImplementModel) || o.claudeModel,
+          ...(o.claudeEffort ? ["--effort", o.claudeEffort] : [])]
       : // Gemini runs through Antigravity's `agy` (Google sign-in), which takes the prompt only as an argument.
         // shortcut: macOS caps arguments at ~1 MB; prompts here stay far below that (diffs are cut at 30k).
         ["agy", "--dangerously-skip-permissions", ...(o.geminiModel ? ["--model", o.geminiModel] : []), `--print=${prompt}`];
@@ -166,11 +169,14 @@ interface Opts extends PeerOpts {
 export function resumePeers(saved: PeerOpts | undefined, current: PeerOpts, explicit: Partial<Record<keyof PeerOpts, boolean>>): PeerOpts {
   if (!saved) return current;
   const pick = <K extends keyof PeerOpts>(k: K) => (explicit[k] ? current[k] : saved[k]);
-  return { claudeModel: pick("claudeModel")!, claudeConfigDir: pick("claudeConfigDir"), geminiModel: pick("geminiModel") };
+  return {
+    claudeModel: pick("claudeModel")!, claudeImplementModel: pick("claudeImplementModel"), claudeEffort: pick("claudeEffort"),
+    claudeConfigDir: pick("claudeConfigDir"), geminiModel: pick("geminiModel"),
+  };
 }
 
 const describePeers = (p: PeerOpts) =>
-  `claude: ${p.claudeModel}, login ${p.claudeConfigDir ?? "~/.claude (claude's default)"} · gemini: ${p.geminiModel || "agy's default"}`;
+  `claude: ${p.claudeModel} (implement: ${p.claudeImplementModel || p.claudeModel}), effort ${p.claudeEffort || "from the login's settings"}, login ${p.claudeConfigDir ?? "~/.claude (claude's default)"} · gemini: ${p.geminiModel || "agy's default"}`;
 
 class Run {
   constructor(public root: string, public wt: string, public runsRoot: string, public st: State, public opts: Opts) {}
@@ -271,7 +277,7 @@ APPROVE means this Phase's work is done as it stands now. Write nothing after th
   }
 
   async runPeer(peer: Peer, prompt: string): Promise<{ ok: boolean; out: string; err: string; why?: string }> {
-    const { cmd, env, viaArg } = peerCommand(peer, this.opts, prompt);
+    const { cmd, env, viaArg } = peerCommand(peer, PHASES[this.st.phase], this.opts, prompt);
     const proc = Bun.spawn(cmd, { cwd: this.wt, env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
     proc.stdin.write(viaArg ? "" : prompt);
     proc.stdin.end();
@@ -518,14 +524,19 @@ async function ensureRepo(cwd: string, mayCreate: boolean): Promise<string> {
   return root!;
 }
 
+const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+
 const USAGE = `Usage, from your project's folder (Pong creates a git repo there if it has none):
-  pong "<Brief>" [--gate] [--max-turns 8] [--turn-timeout 20] [--copy <file>]... [--claude-model claude-opus-5-5] [--claude-config-dir <dir>] [--gemini-model gemini-4-neon-high]
-  pong --resume <slug> [--claude-model <id>] [--claude-config-dir <dir>] [--gemini-model <name>]
+  pong "<Brief>" [--gate] [--max-turns 8] [--turn-timeout 20] [--copy <file>]... [--claude-model claude-sonnet-5-5]
+    [--claude-implement-model claude-opus-5-5] [--claude-effort medium] [--claude-config-dir <dir>] [--gemini-model gemini-4-neon-high]
+  pong --resume <slug> [--claude-model <id>] [--claude-implement-model <id>] [--claude-effort <level>] [--claude-config-dir <dir>] [--gemini-model <name>]
   pong --abort <slug>
 
 Both Peers use your existing sign-ins, no API keys: claude (Claude login) and agy (Antigravity, Google login).
 The claude Peer signs in from --claude-config-dir, else $CLAUDE_CONFIG_DIR, else ~/.claude-personal if it
 exists, else claude's default (~/.claude).
+--claude-model is used in Spec, Plan and Test; --claude-implement-model in Implement, where the heavy work is.
+--claude-effort is low, medium, high, xhigh or max; --claude-effort "" uses the login's own effortLevel setting.
 --gemini-model takes a name from \`agy models\`; the default is Gemini 4 Neon (High), and --gemini-model ""
 uses agy's own default.
 A resumed Run keeps the login and models it started with; a flag passed with --resume replaces that one.`;
@@ -541,6 +552,8 @@ async function main() {
       // No parseArgs defaults for the Peer options: a resume needs to know which ones were passed.
       // The models are pinned rather than aliases so a Run is reproducible; bump them here deliberately.
       "claude-model": { type: "string" },
+      "claude-implement-model": { type: "string" },
+      "claude-effort": { type: "string" },
       "claude-config-dir": { type: "string" },
       "gemini-model": { type: "string" },
       resume: { type: "string" },
@@ -554,15 +567,20 @@ async function main() {
     gate: v.gate!,
     maxTurns: Number(v["max-turns"]),
     timeoutMs: Number(v["turn-timeout"]) * 60_000,
-    claudeModel: v["claude-model"] || "claude-opus-5-5",
+    claudeModel: v["claude-model"] || "claude-sonnet-5-5",
+    claudeImplementModel: v["claude-implement-model"] || "claude-opus-5-5",
+    claudeEffort: v["claude-effort"] ?? "medium",
     claudeConfigDir: claudeConfigDir(v["claude-config-dir"]),
     geminiModel: v["gemini-model"] ?? "gemini-4-neon-high",
   };
   const explicit = {
     claudeModel: v["claude-model"] !== undefined,
+    claudeImplementModel: v["claude-implement-model"] !== undefined,
+    claudeEffort: v["claude-effort"] !== undefined,
     claudeConfigDir: v["claude-config-dir"] !== undefined,
     geminiModel: v["gemini-model"] !== undefined,
   };
+  if (opts.claudeEffort && !EFFORTS.includes(opts.claudeEffort)) throw new Error(`--claude-effort must be one of ${EFFORTS.join(", ")} (or "")`);
   if (!(opts.maxTurns >= 2) || !(opts.timeoutMs > 0)) throw new Error("--max-turns must be ≥ 2 and --turn-timeout > 0 (minutes)");
 
   const root = await ensureRepo(realpathSync(process.cwd()), !(v.resume ?? v.abort));
@@ -612,7 +630,10 @@ async function main() {
   const st: State = {
     brief, slug, copies: v.copy!, phase: 0, turnInPhase: 0, turnCount: 0, nextPeer: "claude", prev: null, notes: {},
     lastTurn: null, phaseStart: head, checkOutput: "", turnsPerPhase: {}, rulings: 0, pending: null, lastCheck: "",
-    peers: { claudeModel: opts.claudeModel, claudeConfigDir: opts.claudeConfigDir, geminiModel: opts.geminiModel },
+    peers: {
+      claudeModel: opts.claudeModel, claudeImplementModel: opts.claudeImplementModel, claudeEffort: opts.claudeEffort,
+      claudeConfigDir: opts.claudeConfigDir, geminiModel: opts.geminiModel,
+    },
   };
   console.log(c.dim(`Peers: ${describePeers(st.peers!)}`));
   const run = new Run(root, wt, runsRoot, st, opts);

@@ -59,23 +59,33 @@ test("absPath expands ~ and resolves relative paths against the start folder", (
 test("peerCommand: claude gets the login and model, gemini doesn't get the login", () => {
   const o = { claudeModel: "claude-opus-5-5", claudeConfigDir: "/h/.claude-personal", geminiModel: "gemini-4-neon-high" };
   const env = { PATH: "/bin", CLAUDE_CONFIG_DIR: "/parent" };
-  const cl = peerCommand("claude", o, "hi", env);
+  const cl = peerCommand("claude", "spec", o, "hi", env);
   expect(cl.cmd).toEqual(["claude", "-p", "--dangerously-skip-permissions", "--model", "claude-opus-5-5"]);
   expect(cl.env.CLAUDE_CONFIG_DIR).toBe("/h/.claude-personal");
   expect(cl.viaArg).toBe(false);
-  const ge = peerCommand("gemini", o, "hi", env);
+  const ge = peerCommand("gemini", "spec", o, "hi", env);
   expect(ge.cmd).toEqual(["agy", "--dangerously-skip-permissions", "--model", "gemini-4-neon-high", "--print=hi"]);
   expect(ge.env.CLAUDE_CONFIG_DIR).toBe("/parent");
   expect(ge.viaArg).toBe(true);
-  expect(peerCommand("gemini", { ...o, geminiModel: "" }, "hi", env).cmd).toEqual(["agy", "--dangerously-skip-permissions", "--print=hi"]);
-  expect(peerCommand("claude", { ...o, claudeConfigDir: undefined }, "hi", { PATH: "/bin" }).env.CLAUDE_CONFIG_DIR).toBeUndefined();
-  const seam = peerCommand("claude", o, "hi", { PONG_CLAUDE_CMD: "echo x" });
+  expect(peerCommand("gemini", "spec", { ...o, geminiModel: "" }, "hi", env).cmd).toEqual(["agy", "--dangerously-skip-permissions", "--print=hi"]);
+  expect(peerCommand("claude", "spec", { ...o, claudeConfigDir: undefined }, "hi", { PATH: "/bin" }).env.CLAUDE_CONFIG_DIR).toBeUndefined();
+  const seam = peerCommand("claude", "spec", o, "hi", { PONG_CLAUDE_CMD: "echo x" });
   expect(seam).toMatchObject({ cmd: ["sh", "-c", "echo x"], viaArg: false });
   expect(seam.env.CLAUDE_CONFIG_DIR).toBe("/h/.claude-personal");
 });
 
+test("peerCommand: claude uses the Implement model in Implement only, and passes effort when set", () => {
+  const o = { claudeModel: "sonnet-x", claudeImplementModel: "opus-x", claudeEffort: "medium" };
+  expect(peerCommand("claude", "plan", o, "hi", {}).cmd).toEqual(["claude", "-p", "--dangerously-skip-permissions", "--model", "sonnet-x", "--effort", "medium"]);
+  expect(peerCommand("claude", "implement", o, "hi", {}).cmd).toEqual(["claude", "-p", "--dangerously-skip-permissions", "--model", "opus-x", "--effort", "medium"]);
+  // A Run from before these fields: one model throughout, effort from the login's settings
+  expect(peerCommand("claude", "implement", { claudeModel: "old" }, "hi", {}).cmd).toEqual(["claude", "-p", "--dangerously-skip-permissions", "--model", "old"]);
+  expect(peerCommand("claude", "test", { ...o, claudeEffort: "" }, "hi", {}).cmd).not.toContain("--effort");
+  expect(peerCommand("gemini", "implement", { ...o, geminiModel: "" }, "hi", {}).cmd).toEqual(["agy", "--dangerously-skip-permissions", "--print=hi"]);
+});
+
 test("the spawned claude process really sees the login folder", () => {
-  const { cmd, env } = peerCommand("claude", { claudeModel: "m", claudeConfigDir: "/h/.claude-x" }, "", { ...process.env, PONG_CLAUDE_CMD: 'printf %s "$CLAUDE_CONFIG_DIR"' });
+  const { cmd, env } = peerCommand("claude", "spec", { claudeModel: "m", claudeConfigDir: "/h/.claude-x" }, "", { ...process.env, PONG_CLAUDE_CMD: 'printf %s "$CLAUDE_CONFIG_DIR"' });
   const r = Bun.spawnSync(cmd, { env, stdout: "pipe" });
   expect(r.stdout.toString()).toBe("/h/.claude-x");
 });
@@ -86,4 +96,8 @@ test("resumePeers keeps the Run's login and models unless a flag was passed", ()
   expect(resumePeers(saved, now, {})).toEqual(saved);
   expect(resumePeers(saved, now, { claudeConfigDir: true })).toEqual({ ...saved, claudeConfigDir: "/h/.claude-personal" });
   expect(resumePeers(undefined, now, {})).toEqual(now); // a Run from before Pong saved these
+  // A Run from before effort and the Implement model were saved keeps running the way it started
+  const tuned = { ...now, claudeImplementModel: "opus", claudeEffort: "medium" };
+  expect(resumePeers(saved, tuned, {})).toEqual({ ...saved, claudeImplementModel: undefined, claudeEffort: undefined });
+  expect(resumePeers(saved, tuned, { claudeEffort: true }).claudeEffort).toBe("medium");
 });

@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 
-import { turnLines } from '../hooks/register'
+import { briefRows, flagArgs, turnLines } from '../hooks/register'
 
 const BAND = {
   plugin: 'pong-band',
@@ -42,6 +42,33 @@ test('Draft Brief fills the field, Send runs pong in the Terminal panel', async 
   }
 })
 
+test('the flag buttons add Pong flags to the command', async ($, on) => {
+  const calls: { args?: Record<string, unknown> }[] = []
+  on('model.fork', () => ({ value: { isAnswered: true, text: 'Do X.', usage: {} } }) as never)
+  on('session.cwd', () => ({ value: '/p/game' }))
+  on('clock.now', () => ({ value: 7 }) as never)
+  on('fs.write', () => ({ value: undefined }) as never)
+  on('mcp.call', (_, e) => {
+    calls.push(e as never)
+    return { value: { content: [{ type: 'text', text: 'ok' }], isError: false } } as never
+  })
+  on('ui.toast', () => ({ value: undefined }) as never)
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' } as never)
+  await ui.press({ key: 'draft' })
+  await ui.press({ key: 'gate' })
+  await ui.press({ key: 'claude-effort' }) // medium → high
+  await ui.press({ key: 'gemini-effort' }) // high → xhigh
+  await ui.press({ key: 'gemini-effort' }) // xhigh → low
+  expect((await ui.find({ type: 'Button', label: 'Gemini effort: low' })) != null).toBe(true)
+  await ui.input({ key: 'brief', text: 'Do X.' })
+  expect(calls[0]!.args!.command).toBe('pong "$(cat /tmp/pong-brief-7.txt)" --gate --claude-effort high --gemini-model gemini-4-neon-low')
+  await ui.unmount()
+})
+
+test('flags at Pong\'s defaults add nothing', () => {
+  expect(flagArgs({ gate: false, claudeEffort: 'medium', geminiEffort: 'high' })).toBe('')
+})
+
 test('nothing to fork leaves a note and no Run', async ($, on) => {
   on('model.fork', () => ({ value: { isAnswered: false, reason: 'nothing-to-fork', usage: {} } }) as never)
   const ui = await $.ui.mount({ ...BAND, surface: 'desktop' } as never)
@@ -61,6 +88,13 @@ test('a refused terminal call shows its reason in the band', async ($, on) => {
   await ui.input({ key: 'brief', text: 'Do X.' })
   expect((await ui.find({ type: 'Text', text: /Could not start Pong in \/elsewhere/ })) != null).toBe(true)
   await ui.unmount()
+})
+
+test('the Brief field grows with its text, 4 to 12 rows', () => {
+  expect(briefRows('')).toBe(4)
+  expect(briefRows('x'.repeat(400))).toBe(6)
+  expect(briefRows('a\nb\nc\nd\ne')).toBe(6)
+  expect(briefRows('x'.repeat(5000))).toBe(12)
 })
 
 test('turnLines makes one short line per Turn', () => {

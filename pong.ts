@@ -14,11 +14,14 @@ export type Peer = "claude" | "gemini";
 export type Verdict = "APPROVE" | "CONTINUE" | "ESCALATE";
 
 // Turn logs and metadata: never count as deliverable edits.
-// Commits must be authored by a GitHub account linked to Vercel, or Vercel refuses to deploy them
-const AUTHOR = ["-c", "user.name=Patrick Daly", "-c", "user.email=167528+developdaly@users.noreply.github.com"];
 const META = [".pong/state.json", ".pong/transcript.md", ".pong/turns/"];
 // Only the user writes these; anything a Peer does to them is put back.
 const PROTECTED = [".pong/brief.md", ".pong/rulings.md"];
+
+// Commit as the user's own git identity (hosts like Vercel only deploy commits from a linked account); Pong's only if none is set.
+function author(dir: string): string[] {
+  return Bun.spawnSync(["git", "-C", dir, "config", "user.email"]).exitCode === 0 ? [] : ["-c", "user.name=Pong", "-c", "user.email=pong@localhost"];
+}
 
 // ---------- pure logic (tested in pong.test.ts) ----------
 
@@ -205,7 +208,7 @@ class Run {
     git(this.wt, "add", "-A");
     git(this.wt, "add", "-f", ".pong");
     if (this.st.copies.length) git(this.wt, "reset", "-q", "--", ...this.st.copies); // never commit --copy files
-    git(this.wt, ...AUTHOR, "commit", "-q", "--no-verify", "--allow-empty", "-m", msg);
+    git(this.wt, ...author(this.wt), "commit", "-q", "--no-verify", "--allow-empty", "-m", msg);
   }
 
   deliverableEdits(base: string): string[] {
@@ -483,7 +486,7 @@ ${PHASES.map((p) => `| ${p} | ${this.st.turnsPerPhase[p] ?? 0} |`).join("\n")}
     this.commit(`pong: run ${aborted ? "aborted" : "complete"}`);
     cpSync(this.p(".pong"), record, { recursive: true });
     git(this.wt, "rm", "-r", "-q", "--cached", ".pong");
-    git(this.wt, ...AUTHOR, "commit", "-q", "--no-verify", "-m", "pong: remove .pong before handoff");
+    git(this.wt, ...author(this.wt), "commit", "-q", "--no-verify", "-m", "pong: remove .pong before handoff");
     this.assertWorktree();
     git(this.root, "worktree", "remove", "--force", this.wt);
     console.log(`\n${summary}`);
@@ -518,9 +521,8 @@ async function ensureRepo(cwd: string, mayCreate: boolean): Promise<string> {
       throw new Error("Stopped: nothing committed");
     }
   }
-  const hasIdentity = Bun.spawnSync(["git", "-C", root!, "config", "user.email"]).exitCode === 0;
   git(root!, "add", "-A");
-  git(root!, ...(hasIdentity ? [] : AUTHOR), "commit", "-q", "--no-verify", "--allow-empty", "-m", "Initial commit");
+  git(root!, ...author(root!), "commit", "-q", "--no-verify", "--allow-empty", "-m", "Initial commit");
   return root!;
 }
 

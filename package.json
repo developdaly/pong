@@ -1,6 +1,7 @@
 {
   "name": "pong",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "bin": { "pong": "./pong.ts" },
   "scripts": { "test": "bun test" }

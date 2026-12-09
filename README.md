@@ -47,6 +47,8 @@ A resumed Run keeps the login and models it started with. The Peer flags (`--cla
 
 `pong-band/` is a Claude Code mod that adds a row above the Claude Code prompt. **Draft Brief** writes a Brief from the current session into an editable field. Sending it runs `pong "<brief>"` in a "Pong Run" tab of the desktop app's Terminal panel, in the session's working directory. The band then watches the Run's transcript and reports each completed Turn, and the end of the Run, in the session log. The band needs the `pong` command on `PATH`.
 
+<img width="783" height="315" alt="image" src="https://github.com/user-attachments/assets/32d060e3-c376-4632-bdc7-5b7fcdfad025" />
+
 Install it as a local plugin, from the repo root:
 
 ```sh

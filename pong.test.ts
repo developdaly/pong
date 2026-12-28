@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { parseReply, parseWork } from "./objections";
 import { absPath, claudeConfigDir, isConsensus, isDeliverable, parseVerdict, peerCommand, planCommands, resumePeers, slugify } from "./pong";
 
 test("parseVerdict reads the last line, note above it", () => {
@@ -100,4 +101,32 @@ test("resumePeers keeps the Run's login and models unless a flag was passed", ()
   const tuned = { ...now, claudeImplementModel: "opus", claudeEffort: "medium" };
   expect(resumePeers(saved, tuned, {})).toEqual({ ...saved, claudeImplementModel: undefined, claudeEffort: undefined });
   expect(resumePeers(saved, tuned, { claudeEffort: true }).claudeEffort).toBe("medium");
+});
+
+test("parseReply reads objections, answers and the last line", () => {
+  const r = parseReply("Checked the cache.\n\nOBJECTION blocking | src/a.ts:40 | Empty query returns all | even private rows\n- **OBJECTION minor | README.md:3 | Flag is misspelled**\nANSWER G1 FIXED: added the index\nANSWER c2 ACCEPT\n**TURN: DONE**\n\n", "exchange");
+  expect(r).toMatchObject({
+    end: "DONE", note: "Checked the cache.",
+    objections: [
+      { severity: "blocking", where: "src/a.ts:40", text: "Empty query returns all | even private rows" },
+      { severity: "minor", where: "README.md:3", text: "Flag is misspelled" },
+    ],
+    answers: [{ id: "G1", kind: "FIXED", text: "added the index" }, { id: "C2", kind: "ACCEPT", text: "" }],
+  });
+  expect(parseReply("x\nTURN: ESCALATE: which folder?", "review")).toMatchObject({ end: "ESCALATE", reason: "which folder?" });
+});
+
+test("parseReply says why a reply is invalid instead of dropping lines", () => {
+  for (const bad of ["", "TURN: DONE\nthanks!", "TURN: MAYBE", "TURN: ESCALATE", "TURN: CONTINUE"])
+    expect(parseReply(bad, "exchange")).toBeString();
+  expect(parseReply("TURN: CONTINUE", "making")).toMatchObject({ end: "CONTINUE" });
+  for (const bad of ["OBJECTION high | a.ts:1 | x", "OBJECTION blocking | a.ts:1", "ANSWER G1: FIXED", "ANSWER G1 DISPUTED", "ANSWER G1 HOLD:"])
+    expect(parseReply(`${bad}\nTURN: DONE`, "exchange")).toContain(bad);
+});
+
+test("parseWork needs Exists and a Check line, or Check: none", () => {
+  expect(parseWork("The plan.\n\nExists: yes\n- **Check:** `bun test`\nSetup: `bun install`")).toEqual({ exists: true, check: "bun test", setup: "bun install" });
+  expect(parseWork("Exists: no\nCheck: none")).toEqual({ exists: false, check: undefined, setup: undefined });
+  expect(parseWork("Exists: yes\nCheck: bun test")).toBeNull(); // no backticks: refuse, don't skip the tests
+  expect(parseWork("Check: `bun test`")).toBeNull();
 });

@@ -1,6 +1,17 @@
 # Pong
 
-Two AI models, Claude and Gemini, take Turns on one request (a Brief), moving through Spec → Plan → Implement → Test in a git worktree of your project. Each Phase ends only when both agree it's done. Vocabulary is in [GLOSSARY.md](GLOSSARY.md); design decisions are in [docs/adr/](docs/adr/).
+Two AI models, Claude and Gemini, review the same piece of work, challenge it, improve it, and reach a verdict, or knowingly disagree. The work can be a spec, a plan, a branch, your uncommitted changes, or something Pong builds first. It all happens in a git worktree of your project.
+
+1. **Opening.** Claude writes down what the work is, where it is, what it's judged against and how to test it.
+2. **Making,** only if the work doesn't exist yet. Claude builds it.
+3. **First reviews.** Each model reviews the work without seeing the other's review.
+4. **Exchange.** Every objection is fixed, disputed or accepted as it stands, and the model that raised it checks the answer. Pong runs your tests itself.
+5. **Verdict.** Pong works it out from how the objections ended:
+   - **Ready:** nothing blocking is left.
+   - **Split:** the models still disagree about something blocking. You get both arguments.
+   - **Not ready:** a blocking fault is agreed but not fixed, or the tests fail.
+
+Vocabulary is in [GLOSSARY.md](GLOSSARY.md); design decisions are in [docs/adr/](docs/adr/).
 
 ## Setup
 
@@ -19,19 +30,24 @@ Pong commits each Turn as your own git identity (`user.name` / `user.email`), or
 Run from your project's folder. Pong creates a git repo there if it has none.
 
 ```sh
-pong "<Brief>" [flags]     # start a Run
+pong "Review docs/specs/search.md"
+pong "Review this branch against docs/specs/search.md"
+pong "Build docs/plans/search.md"
 pong --resume <slug>       # continue a paused Run
 pong --abort <slug>        # end a paused Run
 ```
 
+If you have uncommitted changes, Pong lists them and asks whether to bring them into the Run. Your checkout and staged files aren't touched either way.
+
+The result is on the branch `pong/<slug>`. Pong never merges or pushes it.
+
 | Flag | Default | What it does |
 |------|---------|--------------|
-| `--gate` | off | Pause after each Phase's Consensus and ask before starting the next. |
-| `--max-turns <n>` | `8` | Turns allowed per Phase before Pong escalates to you. At least 2. |
+| `--max-turns <n>` | `8` | Turns allowed in Making, and separately in the exchange. At least 2. If Making runs out, Pong asks you. If the exchange does, open objections are recorded as unsettled. |
 | `--turn-timeout <min>` | `20` | Minutes before a Turn (or Setup/Check command) is killed. |
 | `--copy <file>` | none | Copy a gitignored file (e.g. `.env`) into the Run's worktree. Repeatable. Never committed. |
-| `--claude-model <id>` | `claude-sonnet-5-5` | Claude model for Spec, Plan and Test. |
-| `--claude-implement-model <id>` | `claude-opus-5-5` | Claude model for Implement. |
+| `--claude-model <id>` | `claude-sonnet-5-5` | Claude model for everything but Making. |
+| `--claude-implement-model <id>` | `claude-opus-5-5` | Claude model for Making. |
 | `--claude-effort <level>` | `medium` | `low`, `medium`, `high`, `xhigh` or `max`. `""` uses the login's own effort setting. |
 | `--claude-config-dir <dir>` | see below | Which Claude login the Claude Peer uses. |
 | `--gemini-model <name>` | `gemini-4-neon-high` | A name from `agy models`. `""` uses agy's own default. |

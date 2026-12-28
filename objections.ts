@@ -52,7 +52,7 @@ export function parseReply(out: string, stage: Stage): Reply | string {
 
 // What .pong/work.md says; null when it lacks `Exists: yes|no` or a Check line (a command in backticks, or "none").
 export function parseWork(md: string): { exists: boolean; check?: string; setup?: string } | null {
-  const get = (k: string, value: string) => md.match(new RegExp(`^[\\s>*-]*\\**${k}\\**:\\**\\s*${value}`, "mi"))?.[1].trim();
+  const get = (k: string, value: string) => md.match(new RegExp(`^[\\s>*\`-]*${k}\\**:\\**\\s*${value}`, "mi"))?.[1].trim();
   const exists = get("Exists", "(yes|no)\\b")?.toLowerCase();
   const check = get("Check", "`([^`]+)`");
   if (!exists || (!check && !get("Check", "(none)\\b"))) return null;

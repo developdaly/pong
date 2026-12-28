@@ -1,41 +1,19 @@
 import { expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { applyReply, openT1, parseReply, parseWork, report, runOut, verdict, waitingOn, type Objection, type Peer, type Reply, type Severity } from "./objections";
 import { buildPrompt, type PromptInput } from "./prompts";
-import { absPath, claudeConfigDir, isConsensus, isDeliverable, parseVerdict, peerCommand, planCommands, resumePeers, slugify } from "./pong";
-
-test("parseVerdict reads the last line, note above it", () => {
-  expect(parseVerdict("Fixed the header.\n\nVERDICT: APPROVE\n\n")).toEqual({ verdict: "APPROVE", reason: "", note: "Fixed the header." });
-  expect(parseVerdict("**VERDICT: CONTINUE**")?.verdict).toBe("CONTINUE");
-  expect(parseVerdict("x\nVERDICT: ESCALATE: Brief is ambiguous")).toMatchObject({ verdict: "ESCALATE", reason: "Brief is ambiguous" });
-});
-
-test("parseVerdict rejects missing, trailing-text and reasonless ESCALATE", () => {
-  expect(parseVerdict("")).toBeNull();
-  expect(parseVerdict("VERDICT: APPROVE\nthanks!")).toBeNull();
-  expect(parseVerdict("VERDICT: MAYBE")).toBeNull();
-  expect(parseVerdict("VERDICT: ESCALATE")).toBeNull();
-});
-
-test("Consensus needs two APPROVEs in a row, the second without edits", () => {
-  expect(isConsensus({ verdict: "APPROVE" }, "APPROVE", false)).toBe(true);
-  expect(isConsensus({ verdict: "APPROVE" }, "APPROVE", true)).toBe(false); // edited: the other Peer must see it
-  expect(isConsensus({ verdict: "CONTINUE" }, "APPROVE", false)).toBe(false); // other Peer still wanted work
-  expect(isConsensus(null, "APPROVE", false)).toBe(false); // first Turn of a Phase
-  expect(isConsensus({ verdict: "APPROVE" }, "CONTINUE", false)).toBe(false);
-});
-
-test("planCommands finds Check and optional Setup", () => {
-  const plan = "## Steps\n1. do it\n\nSetup: `bun install`\n- **Check:** `bun test && bun run lint`\n";
-  expect(planCommands(plan)).toEqual({ setup: "bun install", check: "bun test && bun run lint" });
-  expect(planCommands("Check: `npm test`")).toEqual({ setup: undefined, check: "npm test" });
-  expect(planCommands("we will check: things")).toEqual({ setup: undefined, check: undefined });
-});
+import { absPath, claudeConfigDir, forkPoint, isDeliverable, peerCommand, resumePeers, slugify } from "./pong";
 
 test("slugify and deliverable filter", () => {
   expect(slugify("I need a landing page to sell a t-shirt!", new Date("2026-11-24T12:34:00Z"))).toBe("i-need-a-landing-page-202611241234");
   expect(slugify("???", new Date("2026-11-24T12:34:00Z"))).toBe("run-202611241234");
-  expect(isDeliverable(".pong/spec.md")).toBe(true);
-  expect(isDeliverable(".pong/turns/001-spec-claude.md")).toBe(false);
+  expect(isDeliverable("a.md")).toBe(true);
+  expect(isDeliverable(".pong/work.md")).toBe(true);
+  expect(isDeliverable(".pong/turns/001-opening-claude.md")).toBe(false);
+  expect(isDeliverable(".pong/brief.md")).toBe(false);
+  expect(isDeliverable(".pong/rulings.md")).toBe(false);
   expect(isDeliverable(".pong/state.json")).toBe(false);
 });
 
@@ -61,33 +39,33 @@ test("absPath expands ~ and resolves relative paths against the start folder", (
 test("peerCommand: claude gets the login and model, gemini doesn't get the login", () => {
   const o = { claudeModel: "claude-opus-5-5", claudeConfigDir: "/h/.claude-personal", geminiModel: "gemini-4-neon-high" };
   const env = { PATH: "/bin", CLAUDE_CONFIG_DIR: "/parent" };
-  const cl = peerCommand("claude", "spec", o, "hi", env);
+  const cl = peerCommand("claude", "opening", o, "hi", env);
   expect(cl.cmd).toEqual(["claude", "-p", "--dangerously-skip-permissions", "--model", "claude-opus-5-5"]);
   expect(cl.env.CLAUDE_CONFIG_DIR).toBe("/h/.claude-personal");
   expect(cl.viaArg).toBe(false);
-  const ge = peerCommand("gemini", "spec", o, "hi", env);
+  const ge = peerCommand("gemini", "review", o, "hi", env);
   expect(ge.cmd).toEqual(["agy", "--dangerously-skip-permissions", "--model", "gemini-4-neon-high", "--print=hi"]);
   expect(ge.env.CLAUDE_CONFIG_DIR).toBe("/parent");
   expect(ge.viaArg).toBe(true);
-  expect(peerCommand("gemini", "spec", { ...o, geminiModel: "" }, "hi", env).cmd).toEqual(["agy", "--dangerously-skip-permissions", "--print=hi"]);
-  expect(peerCommand("claude", "spec", { ...o, claudeConfigDir: undefined }, "hi", { PATH: "/bin" }).env.CLAUDE_CONFIG_DIR).toBeUndefined();
-  const seam = peerCommand("claude", "spec", o, "hi", { PONG_CLAUDE_CMD: "echo x" });
+  expect(peerCommand("gemini", "review", { ...o, geminiModel: "" }, "hi", env).cmd).toEqual(["agy", "--dangerously-skip-permissions", "--print=hi"]);
+  expect(peerCommand("claude", "opening", { ...o, claudeConfigDir: undefined }, "hi", { PATH: "/bin" }).env.CLAUDE_CONFIG_DIR).toBeUndefined();
+  const seam = peerCommand("claude", "opening", o, "hi", { PONG_CLAUDE_CMD: "echo x" });
   expect(seam).toMatchObject({ cmd: ["sh", "-c", "echo x"], viaArg: false });
   expect(seam.env.CLAUDE_CONFIG_DIR).toBe("/h/.claude-personal");
 });
 
-test("peerCommand: claude uses the Implement model in Implement only, and passes effort when set", () => {
+test("peerCommand: claude uses the Making model in Making only, and passes effort when set", () => {
   const o = { claudeModel: "sonnet-x", claudeImplementModel: "opus-x", claudeEffort: "medium" };
-  expect(peerCommand("claude", "plan", o, "hi", {}).cmd).toEqual(["claude", "-p", "--dangerously-skip-permissions", "--model", "sonnet-x", "--effort", "medium"]);
-  expect(peerCommand("claude", "implement", o, "hi", {}).cmd).toEqual(["claude", "-p", "--dangerously-skip-permissions", "--model", "opus-x", "--effort", "medium"]);
+  expect(peerCommand("claude", "review", o, "hi", {}).cmd).toEqual(["claude", "-p", "--dangerously-skip-permissions", "--model", "sonnet-x", "--effort", "medium"]);
+  expect(peerCommand("claude", "making", o, "hi", {}).cmd).toEqual(["claude", "-p", "--dangerously-skip-permissions", "--model", "opus-x", "--effort", "medium"]);
   // A Run from before these fields: one model throughout, effort from the login's settings
-  expect(peerCommand("claude", "implement", { claudeModel: "old" }, "hi", {}).cmd).toEqual(["claude", "-p", "--dangerously-skip-permissions", "--model", "old"]);
-  expect(peerCommand("claude", "test", { ...o, claudeEffort: "" }, "hi", {}).cmd).not.toContain("--effort");
-  expect(peerCommand("gemini", "implement", { ...o, geminiModel: "" }, "hi", {}).cmd).toEqual(["agy", "--dangerously-skip-permissions", "--print=hi"]);
+  expect(peerCommand("claude", "making", { claudeModel: "old" }, "hi", {}).cmd).toEqual(["claude", "-p", "--dangerously-skip-permissions", "--model", "old"]);
+  expect(peerCommand("claude", "exchange", { ...o, claudeEffort: "" }, "hi", {}).cmd).not.toContain("--effort");
+  expect(peerCommand("gemini", "exchange", { ...o, geminiModel: "" }, "hi", {}).cmd).toEqual(["agy", "--dangerously-skip-permissions", "--print=hi"]);
 });
 
 test("the spawned claude process really sees the login folder", () => {
-  const { cmd, env } = peerCommand("claude", "spec", { claudeModel: "m", claudeConfigDir: "/h/.claude-x" }, "", { ...process.env, PONG_CLAUDE_CMD: 'printf %s "$CLAUDE_CONFIG_DIR"' });
+  const { cmd, env } = peerCommand("claude", "opening", { claudeModel: "m", claudeConfigDir: "/h/.claude-x" }, "", { ...process.env, PONG_CLAUDE_CMD: 'printf %s "$CLAUDE_CONFIG_DIR"' });
   const r = Bun.spawnSync(cmd, { env, stdout: "pipe" });
   expect(r.stdout.toString()).toBe("/h/.claude-x");
 });
@@ -127,6 +105,7 @@ test("parseReply says why a reply is invalid instead of dropping lines", () => {
 
 test("parseWork needs Exists and a Check line, or Check: none", () => {
   expect(parseWork("The plan.\n\nExists: yes\n- **Check:** `bun test`\nSetup: `bun install`")).toEqual({ exists: true, check: "bun test", setup: "bun install" });
+  expect(parseWork("- `Exists: yes`\n- `Check: none`")).toMatchObject({ exists: true }); // copied with the prompt's backticks
   expect(parseWork("Exists: no\nCheck: none")).toEqual({ exists: false, check: undefined, setup: undefined });
   expect(parseWork("Exists: yes\nCheck: bun test")).toBeNull(); // no backticks: refuse, don't skip the tests
   expect(parseWork("Check: `bun test`")).toBeNull();
@@ -265,4 +244,157 @@ test("prompts: CONTINUE only in Making, failing tests shown to reviewers, empty 
     if (stage === "review" || stage === "exchange") expect(p).toContain("boom");
   }
   expect(buildPrompt({ ...input, stage: "making", note: "half done" })).toContain("half done");
+});
+
+// ---------- whole Runs, with shell scripts standing in for the Peers ----------
+
+const GIT = ["-c", "user.name=t", "-c", "user.email=t@t"];
+function sh(cmd: string, cwd: string): string {
+  const r = Bun.spawnSync(["sh", "-c", cmd], { cwd, stdout: "pipe", stderr: "pipe" });
+  if (r.exitCode !== 0) throw new Error(`${cmd}: ${r.stderr}`);
+  return r.stdout.toString();
+}
+
+// Runs the real pong.ts in a throwaway project. Each Peer's Turns are shell snippets, run in order in the Run's
+// worktree, with $OUT pointing at a folder outside it. A Turn with no snippet fails.
+function pongRun(turns: Record<Peer, string[]>, o: { args?: string[]; stdin?: string; before?: string; brief?: string } = {}) {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "pong-test-")));
+  const repo = join(dir, "repo"), outDir = join(dir, "out"), home = join(dir, "home");
+  for (const d of [repo, outDir, home]) mkdirSync(d);
+  writeFileSync(join(dir, "peer.sh"), `n=$(( $(cat "$OUT/$1.n" 2>/dev/null || echo 0) + 1 )); echo $n > "$OUT/$1.n"\ncat > "$OUT/$1-$n.prompt"; . "$OUT/$1-$n.turn"\n`);
+  for (const peer of ["claude", "gemini"] as Peer[]) turns[peer].forEach((t, i) => writeFileSync(join(outDir, `${peer}-${i + 1}.turn`), `${t}\n`));
+  sh(`git init -q -b main && echo start > a.md && git add -A && git ${GIT.join(" ")} commit -qm start`, repo);
+  if (o.before) sh(o.before, repo);
+  const env = { ...process.env, HOME: home, OUT: outDir, CLAUDE_CONFIG_DIR: "", PONG_CLAUDE_CMD: `sh ${dir}/peer.sh claude`, PONG_GEMINI_CMD: `sh ${dir}/peer.sh gemini` };
+  const again = (args: string[], stdin = "\n") => {
+    const r = Bun.spawnSync(["bun", join(import.meta.dir, "pong.ts"), ...args], { cwd: repo, env, stdin: Buffer.from(stdin), stdout: "pipe", stderr: "pipe" });
+    return { code: r.exitCode, out: r.stdout.toString() + r.stderr.toString() };
+  };
+  const read = (f: string) => (existsSync(f) ? readFileSync(f, "utf8") : "");
+  const first = again([o.brief ?? "Review a.md", ...(o.args ?? [])], o.stdin);
+  const branch = sh("git branch --list 'pong/*' --format='%(refname:short)'", repo).trim();
+  const runs = join(home, "pong-runs");
+  const wt = branch ? join(runs, readdirSync(runs)[0], branch.slice(5)) : "";
+  return {
+    ...first, repo, branch, wt, record: `${wt}.record`, again,
+    prompt: (peer: Peer, n: number) => read(join(outDir, `${peer}-${n}.prompt`)),
+    calls: (peer: Peer) => Number(read(join(outDir, `${peer}.n`)) || 0),
+    file: (name: string) => read(join(outDir, name)),
+    onBranch: () => sh(`git ls-tree -r --name-only ${branch}`, repo).trim().split("\n"),
+    show: (f: string) => sh(`git show ${branch}:${f}`, repo),
+  };
+}
+const RUN = 30_000; // whole Runs start many processes
+
+const open = (check = "none", exists = "yes", more = "") => `printf 'The work is a.md\nExists: ${exists}\nCheck: ${check}\n${more}\n' > .pong/work.md; echo "TURN: DONE"`;
+const say = (...l: string[]) => `cat <<'E'\n${l.join("\n")}\nE`;
+const clean = say("CHECKED", "a.md", "TURN: DONE");
+
+test("a clean review is Ready after three Turns", () => {
+  const r = pongRun({ claude: [open(), clean], gemini: [clean] });
+  expect(r.out).toContain("# Ready\nNo objections. No tests to run.");
+  expect(r.code).toBe(0);
+  expect([r.calls("claude"), r.calls("gemini")]).toEqual([2, 1]);
+  expect(r.onBranch()).toEqual(["a.md"]);
+  expect(existsSync(join(r.record, "summary.md"))).toBe(true);
+  expect(existsSync(r.wt)).toBe(false);
+}, RUN);
+
+test("the second reviewer sees nothing of the first review", () => {
+  const r = pongRun({
+    claude: [open(), "echo SECRET-A", `touch stray; ${say("OBJECTION blocking | a.md:1 | SECRET-B", "TURN: DONE")}`, say("ANSWER C1 ACCEPT", "TURN: DONE")],
+    gemini: [`grep -rl SECRET . > "$OUT/leak"; ls > "$OUT/ls"; ${clean}`, say("ANSWER C1 DISPUTED: x", "TURN: DONE")],
+  });
+  expect(r.calls("gemini")).toBeGreaterThan(0);
+  expect(r.file("leak")).toBe("");
+  expect(r.file("ls")).toBe("a.md\n");
+  expect(r.prompt("gemini", 1)).not.toContain("SECRET");
+  expect(sh(`grep -rl SECRET-A "${r.record}"`, r.repo)).toContain("failed");
+  expect(readFileSync(join(r.record, "transcript.md"), "utf8")).toContain("SECRET-B");
+}, RUN);
+
+test("Making repeats until DONE, then the work is reviewed", () => {
+  const r = pongRun({
+    claude: [open("none", "no"), `touch one; ${say("half done", "TURN: CONTINUE")}`, `touch two; ${say("### Finished", "TURN: DONE")}`, clean],
+    gemini: [clean],
+  }, { brief: "Build it" });
+  expect(r.out).toContain("# Ready");
+  expect(r.prompt("claude", 3)).toContain("half done");
+  expect(r.onBranch()).toEqual(["a.md", "one", "two"]);
+  expect(r.prompt("gemini", 1)).toContain("Exists: yes");
+  expect(r.prompt("gemini", 1)).toContain("git diff");
+  // Headings in a note must not look like Turn headings, which the Pong band reads.
+  expect(readFileSync(join(r.record, "transcript.md"), "utf8").match(/^### .*/gm)).toEqual([
+    "### opening · Turn 1 · claude → DONE", "### making · Turn 1 · claude → CONTINUE", "### making · Turn 2 · claude → DONE",
+    "### first review · Turn 1 · claude → DONE", "### first review · Turn 1 · gemini → DONE",
+  ]);
+}, RUN);
+
+test("Making that never finishes escalates", () => {
+  const more = say("more to do", "TURN: CONTINUE");
+  const r = pongRun({ claude: [open("none", "no"), more, more], gemini: [] }, { args: ["--max-turns", "2"] });
+  expect(r.out).toContain("Escalation");
+  expect(r.out).toContain("Paused");
+  expect(r.calls("gemini")).toBe(0);
+}, RUN);
+
+test("the Opening may only write work.md, and must say what to run", () => {
+  const r = pongRun({ claude: [say("TURN: DONE"), `touch stray; echo x >> a.md; ${open()}`, clean], gemini: [clean] });
+  expect(r.out).toContain("work.md");
+  expect(r.out).toContain("# Ready");
+  expect(r.onBranch()).toEqual(["a.md"]);
+  expect(r.show("a.md")).toBe("start\n");
+}, RUN);
+
+test("what Setup and the Check write is not kept", () => {
+  const r = pongRun({ claude: [open("`test -f dep && echo x > report.txt && echo y >> a.md`", "yes", "Setup: `touch dep`"), clean], gemini: [clean] });
+  expect(r.out).toContain("Tests passed.");
+  expect(r.onBranch()).toEqual(["a.md"]);
+  expect(r.show("a.md")).toBe("start\n");
+}, RUN);
+
+test("a failing Setup escalates", () => {
+  const r = pongRun({ claude: [open("`true`", "yes", "Setup: `exit 3`")], gemini: [] });
+  expect(r.out).toMatch(/Escalation.*Setup/);
+  expect(r.out).toContain("Paused");
+}, RUN);
+
+test("an Escalation in a first review restarts both", () => {
+  const r = pongRun({ claude: [open(), clean, clean], gemini: [say("TURN: ESCALATE: which file?"), clean] }, { stdin: "the short one\n" });
+  expect(r.out).toContain("# Ready");
+  expect(r.calls("claude")).toBe(3);
+  expect(r.prompt("claude", 3)).toContain("the short one");
+}, RUN);
+
+test("a paused Run resumes; one from before the review loop can only be aborted", () => {
+  const ask = say("TURN: ESCALATE: which file?");
+  const r = pongRun({ claude: [ask, open(), clean], gemini: [clean] });
+  expect(r.out).toContain("Paused");
+  const slug = r.branch.slice(5);
+  expect(r.again(["--resume", slug], "the short one\n").out).toContain("# Ready");
+
+  const old = pongRun({ claude: [ask], gemini: [] });
+  const oldSlug = old.branch.slice(5);
+  writeFileSync(join(old.wt, ".pong/state.json"), JSON.stringify({ brief: "b", slug: oldSlug, copies: [], phase: 2, notes: {}, rulings: 0, pending: null }));
+  sh(`git add -A -f .pong && git ${GIT.join(" ")} commit -qm old`, old.wt);
+  const resumed = old.again(["--resume", oldSlug]);
+  expect(resumed.code).toBe(1);
+  expect(resumed.out).toContain("started before Pong's review loop");
+  const aborted = old.again(["--abort", oldSlug]);
+  expect(aborted.out).toContain("# Aborted");
+  expect(aborted.code).toBe(0);
+  expect(existsSync(old.wt)).toBe(false);
+}, RUN);
+
+test("forkPoint finds the nearest default branch, so a stale one can't widen the range", () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "pong-fork-")));
+  const commit = (m: string) => `git ${GIT.join(" ")} commit -q --allow-empty -m ${m}`;
+  sh(`git init -q -b main o && cd o && ${commit("one")} && cd .. && git clone -q o r`, dir);
+  const r = join(dir, "r");
+  sh(commit("unpushed"), r);
+  const main = sh("git rev-parse HEAD", r).trim();
+  sh(`git checkout -q -b feat && ${commit("w1")} && ${commit("w2")}`, r);
+  expect(forkPoint(r)).toBe(main);
+  sh("git checkout -q --detach && git branch -q -D main && git remote remove origin", r);
+  expect(forkPoint(r)).toBe(sh("git rev-parse HEAD", r).trim()); // no default branch to be found
 });

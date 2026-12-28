@@ -1,11 +1,28 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Stage } from '../types'
+import type { Flags, Stage } from '../types'
 
 const stage = atom({ plugin: 'pong-band', key: 'stage' } as const, 'idle' as Stage)
 const draft = atom({ plugin: 'pong-band', key: 'draft' } as const, '')
 const note = atom({ plugin: 'pong-band', key: 'note' } as const, '')
+const flags = atom({ plugin: 'pong-band', key: 'flags' } as const, { gate: false, claudeEffort: 'medium', geminiEffort: 'high' } as Flags)
+
+const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']
+// Gemini's effort is part of the model name (`agy models`); Pong's default is gemini-4-neon-high.
+const GEMINI_EFFORTS = ['low', 'medium', 'high', 'xhigh']
+const cycle = (list: string[], v: string) => list[(list.indexOf(v) + 1) % list.length]!
+
+/** The flags to append to `pong`; an effort left at Pong's default is left out so Pong's own default applies. */
+export const flagArgs = (f: Flags) =>
+  [
+    f.gate ? '--gate' : '',
+    f.claudeEffort !== 'medium' ? `--claude-effort ${f.claudeEffort}` : '',
+    f.geminiEffort !== 'high' ? `--gemini-model gemini-4-neon-${f.geminiEffort}` : '',
+  ]
+    .filter(Boolean)
+    .map(a => ` ${a}`)
+    .join('')
 
 /** One short line per Turn Pong appended to its transcript (`### <phase> · Turn n · <peer> → <VERDICT>[: reason]`). */
 export const turnLines = (added: string) =>
@@ -22,6 +39,11 @@ export const turnLines = (added: string) =>
       const line = parts.join(' · ')
       return line.length > 240 ? `${line.slice(0, 239)}…` : line
     })
+
+// Tall enough to show the whole Brief (the field's own scrolling ignores the mouse wheel), 4–12 rows.
+// shortcut: assumes ~80 characters per row, the band's width isn't known; measure it if the app exposes it.
+export const briefRows = (text: string) =>
+  Math.min(12, Math.max(4, 1 + text.split('\n').reduce((n, l) => n + Math.max(1, Math.ceil(l.length / 80)), 0)))
 
 // Bytes of each Run's transcript already reported, by path; starts over on reload.
 const seen: Record<string, number> = {}
@@ -105,6 +127,7 @@ export const register: Register = on => {
     const send = async (text: string) => {
       const brief = text.trim()
       if (!brief) return
+      const f = await read($, flags)
       // The terminal tool takes one printable-ASCII line, so the Brief goes through a file.
       // shortcut: /tmp files are left behind, harmless; clean up if they pile up.
       const file = `/tmp/pong-brief-${Math.round(await $.clock.now())}.txt`
@@ -112,7 +135,7 @@ export const register: Register = on => {
       const cwd = await $.session.cwd()
       // A refusal (the app's check on cwd, a declined approval) rejects; show it in the band.
       const ran = await $.mcp
-        .call('terminal', 'run_in_terminal', { command: `pong "$(cat ${file})"`, cwd, title: 'Pong Run' })
+        .call('terminal', 'run_in_terminal', { command: `pong "$(cat ${file})"${flagArgs(f)}`, cwd, title: 'Pong Run' })
         .catch((err: unknown) => ({ isError: true, content: [{ type: 'text' as const, text: String(err) }] }))
       const out = ran.content.map(b => (b.type === 'text' ? b.text : '')).join(' ')
       if (ran.isError) {
@@ -136,12 +159,15 @@ export const register: Register = on => {
 
     if (now === 'editing') {
       const text = await read($, draft)
+      const f = await read($, flags)
+      const set = (fn: (f: Flags) => Flags) => update($, flags, fn)
       return (
-        <Box flexDirection="column">
+        // The desktop app draws a multi-row Input a little taller than the rows it lays out; the gap keeps the buttons clear.
+        <Box flexDirection="column" gap="sm">
           <Input
             key="brief"
             label="Pong Brief "
-            rows={3}
+            rows={briefRows(text)}
             value={text}
             submitLabel="send to Pong"
             autoFocus
@@ -150,6 +176,17 @@ export const register: Register = on => {
           />
           <Box>
             <Button key="cancel" label="Cancel" onPress={() => update($, stage, () => 'idle')} />
+            <Button key="gate" label={`Gate: ${f.gate ? 'on' : 'off'}`} onPress={() => set(f => ({ ...f, gate: !f.gate }))} />
+            <Button
+              key="claude-effort"
+              label={`Claude effort: ${f.claudeEffort}`}
+              onPress={() => set(f => ({ ...f, claudeEffort: cycle(CLAUDE_EFFORTS, f.claudeEffort) }))}
+            />
+            <Button
+              key="gemini-effort"
+              label={`Gemini effort: ${f.geminiEffort}`}
+              onPress={() => set(f => ({ ...f, geminiEffort: cycle(GEMINI_EFFORTS, f.geminiEffort) }))}
+            />
             {said ? <Text dimColor> {said}</Text> : null}
           </Box>
         </Box>

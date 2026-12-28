@@ -3,8 +3,8 @@
 // Vocabulary: see GLOSSARY.md. Decisions: docs/adr/.
 import { parseArgs } from "node:util";
 import { createHash } from "node:crypto";
-import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 
@@ -84,8 +84,9 @@ export function isDeliverable(file: string): boolean {
 
 // ---------- shell helpers ----------
 
-function git(cwd: string, ...args: string[]): string {
-  const r = Bun.spawnSync(["git", "-C", cwd, ...args], { stdout: "pipe", stderr: "pipe" });
+const git = (cwd: string, ...args: string[]) => gitWith(process.env, cwd, ...args);
+function gitWith(env: Record<string, string | undefined>, cwd: string, ...args: string[]): string {
+  const r = Bun.spawnSync(["git", "-C", cwd, ...args], { env, stdout: "pipe", stderr: "pipe" });
   if (r.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr.toString().trim()}`);
   return r.stdout.toString().replace(/\n$/, "");
 }
@@ -545,6 +546,23 @@ async function ensureRepo(cwd: string, mayCreate: boolean): Promise<string> {
   return root!;
 }
 
+// A commit of HEAD plus the user's uncommitted changes, made through a copy of the index, so their checkout and
+// staged files are never touched. --copy files keep their committed version, or stay out: they are never committed.
+export function commitUncommitted(root: string, copies: string[]): string {
+  const dir = mkdtempSync(join(tmpdir(), "pong-index-"));
+  try {
+    const index = resolve(root, git(root, "rev-parse", "--git-path", "index"));
+    const env = { ...process.env, GIT_INDEX_FILE: join(dir, "index") };
+    if (existsSync(index)) cpSync(index, env.GIT_INDEX_FILE);
+    gitWith(env, root, "add", "-A");
+    if (copies.length) gitWith(env, root, "reset", "-q", "--", ...copies);
+    const tree = gitWith(env, root, "write-tree");
+    return git(root, ...author(root), "commit-tree", tree, "-p", "HEAD", "-m", "pong: your uncommitted changes");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 
 const USAGE = `Usage, from your project's folder (Pong creates a git repo there if it has none):
@@ -634,18 +652,21 @@ async function main() {
   if (git(root, "ls-files", ".pong")) throw new Error("This repo already tracks a .pong/ directory; Pong can't run here");
   for (const f of v.copy!) if (!existsSync(join(root, f)) || resolve(root, f).indexOf(root + "/") !== 0) throw new Error(`--copy ${f}: no such file inside the project`);
 
-  const dirty = lines(git(root, "status", "--porcelain"));
+  const dirty = lines(git(root, "status", "--porcelain", "-uall"));
+  let bring = false;
   if (dirty.length) {
-    console.log(c.yellow("These uncommitted changes will NOT be part of the Run (it starts from your last commit):"));
+    console.log(c.yellow("You have uncommitted changes:"));
     console.log(dirty.map((l) => `  ${l}`).join("\n"));
-    if (!(await ask("Go ahead without them? [y/N] ")).toLowerCase().startsWith("y")) return;
+    const a = (await ask("Bring these into the Run? Both vendors' models will see them. [y = yes, n = start from the last commit, blank = stop] ")).toLowerCase();
+    if (!["y", "yes", "n", "no"].includes(a)) return console.log("Stopped.");
+    bring = a.startsWith("y");
   }
   console.log(c.yellow(c.bold("⚠ Peers run with every permission auto-approved: they can run any shell command on this machine, unattended.")));
 
   const slug = slugify(brief);
   const wt = join(runsRoot, slug);
   mkdirSync(runsRoot, { recursive: true });
-  git(root, "worktree", "add", "-q", "-b", `pong/${slug}`, wt, "HEAD");
+  git(root, "worktree", "add", "-q", "-b", `pong/${slug}`, wt, bring ? commitUncommitted(root, v.copy!) : "HEAD");
   for (const f of v.copy!) {
     mkdirSync(dirname(join(wt, f)), { recursive: true });
     cpSync(join(root, f), join(wt, f), { recursive: true });

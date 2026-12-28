@@ -484,3 +484,41 @@ test("a change to the user's checkout during a Turn escalates", () => {
   expect(r.out).toMatch(/Escalation.*Your checkout.*changed/);
   expect(readFileSync(join(r.repo, "a.md"), "utf8")).toBe("x\n"); // never reverted
 }, RUN);
+
+// One staged change, one unstaged, one new file inside a new folder.
+const DIRTY = `echo b > b.md; git add -A; git ${GIT.join(" ")} commit -qm two; echo staged > a.md; git add a.md; echo edited > b.md; mkdir -p new/deep; echo n > new/deep/x`;
+const status = "git status --porcelain -uall; git diff --cached; git diff";
+
+test("uncommitted changes: y brings them in and leaves the checkout alone", () => {
+  const r = pongRun({ claude: [open(), clean], gemini: [clean] }, { before: `${DIRTY}; (${status}) > ../before`, stdin: "y\n" });
+  expect(r.out).toContain("new/deep/x"); // listed by name, not just the folder
+  expect(r.out).toContain("# Ready");
+  expect([r.show("a.md"), r.show("b.md"), r.show("new/deep/x")]).toEqual(["staged\n", "edited\n", "n\n"]);
+  expect(sh(`git log --reverse --format=%s main..${r.branch}`, r.repo).split("\n")[0]).toContain("uncommitted changes");
+  expect(sh(status, r.repo)).toBe(readFileSync(join(r.repo, "../before"), "utf8"));
+  expect(r.prompt("gemini", 1)).toContain("git diff");
+}, RUN);
+
+test("uncommitted changes: n leaves them out", () => {
+  const r = pongRun({ claude: [open(), clean], gemini: [clean] }, { before: DIRTY, stdin: "n\n" });
+  expect(r.out).toContain("# Ready");
+  expect(r.onBranch()).toEqual(["a.md", "b.md"]);
+  expect(r.show("b.md")).toBe("b\n");
+}, RUN);
+
+test("uncommitted changes: anything but y or n stops", () => {
+  for (const stdin of ["\n", "maybe\n"]) {
+    const r = pongRun({ claude: [open()], gemini: [] }, { before: DIRTY, stdin });
+    expect([r.code, r.branch, r.calls("claude")]).toEqual([0, "", 0]);
+  }
+}, RUN);
+
+test("uncommitted changes: a --copy file is readable but never committed", () => {
+  const r = pongRun({ claude: [`cat local.env a.md > "$OUT/saw"; ${open()}`, clean], gemini: [clean] }, {
+    before: "echo KEY > local.env; echo SECRET > a.md", stdin: "y\n", args: ["--copy", "local.env", "--copy", "a.md"],
+  });
+  expect(r.file("saw")).toBe("KEY\nSECRET\n");
+  expect(r.out).toContain("# Ready");
+  expect(sh("git log --all --name-only --format=", r.repo)).not.toContain("local.env");
+  expect(sh("git log --all -p", r.repo)).not.toContain("SECRET");
+}, RUN);

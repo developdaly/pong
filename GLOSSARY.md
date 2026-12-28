@@ -1,11 +1,11 @@
 # Pong
 
-A tool where two AI models take turns working on one request, moving from idea to tested result, and each Phase ends only when both agree it's done.
+A tool where two AI models review the same work separately, argue out every objection, and reach a verdict or knowingly disagree.
 
 ## Language
 
 **Run**:
-One use of the tool for one Brief, going from Spec to Test on its own branch of the user's project.
+One use of the tool for one Brief, from Opening to Verdict, on its own branch of the user's project.
 _Avoid_: Session, job, session run
 
 **Brief**:
@@ -13,53 +13,49 @@ The user's original request, word for word. It's the fixed standard all work is 
 _Avoid_: Prompt, intention, goal, task
 
 **Peer**:
-One of the two models taking part. Both Peers have the same rights: either one may edit the work.
+One of the two models taking part. Both Peers review the work with the same rights; only Claude does the Opening and Making.
 _Avoid_: Author, reviewer, agent
 
-**Phase**:
-One of four fixed parts, done in order: Spec, Plan, Implement, Test. A Phase is never revisited.
-_Avoid_: Step, stage
+**Opening**:
+The first Turn. Claude writes down in `.pong/work.md` what the work is, where it is, whether it exists, what it is judged against, and how to test it. Facts only, no opinions.
+_Avoid_: Intake, triage, kickoff
 
-**Spec**:
-The Peers' agreed reading of the Brief: what will be built and how anyone can tell it's right. When the Spec and the Brief conflict, the Brief wins.
-_Avoid_: Requirements, PRD
+**Making**:
+The Turns in which Claude makes the work, if the Opening found that it doesn't exist yet.
+_Avoid_: Implementation, build step
 
-**Plan**:
-The Peers' agreed implementation approach, including the `Check` command and optional `Setup` command. It ranks below the Spec.
-_Avoid_: Design doc, roadmap, architecture
+**First review**:
+Each Peer's own review of the work, done before it can see the other's. It changes no files.
+_Avoid_: Initial pass, critique
+
+**Objection**:
+A fault a Peer raises: where it is, what is wrong, what it leads to, and whether it is blocking or minor. It rests on the Brief, the standard the Brief names, or a fault that can be shown, never on preference. `C1` is Claude's first, `G1` Gemini's; `T1` is raised by Pong when the tests fail. It ends fixed, withdrawn, agreed but not fixed, or in disagreement.
+_Avoid_: Issue, comment, finding
+
+**Exchange**:
+The Turns after the first reviews, in which the Peers alternate until every Objection is settled or the Turns run out. The Peer that raised an Objection never makes the fix.
+_Avoid_: Debate, discussion, round
 
 **Turn**:
-One Peer's single go at the current Phase's work. It ends with a Verdict. A Turn fails if the Peer process exits non-zero, times out, or produces no valid Verdict.
+One Peer's single go. Its last line is `TURN: DONE`, `TURN: CONTINUE` (Making only) or `TURN: ESCALATE: <reason>`. A Turn fails if the Peer process exits non-zero, times out, or gives a reply Pong can't read.
 _Avoid_: Round, iteration, step
 
 **Verdict**:
-The call a Peer makes at the end of each Turn: `APPROVE` (done as it stands), `CONTINUE` (more work needed), or `ESCALATE` (the user has to decide something).
-_Avoid_: Vote, status
-
-**Consensus**:
-A Phase is finished when a Peer gives `APPROVE` on a Turn with no deliverable edits (Turn logs and metadata don't count), and the other Peer's Turn just before it was also `APPROVE`.
-_Avoid_: Agreement, sign-off
+How a Run ends, worked out by Pong from the Objections. **Not ready**: a blocking Objection is agreed but not fixed, or the Check fails. **Split**: a blocking Objection ended in disagreement. **Ready**: everything else.
+_Avoid_: Vote, status, score
 
 **Check**:
-The single command named in the Plan that the tool runs itself to test the work. Implement and Test can reach Consensus only if it passes.
+The single command, named in `.pong/work.md`, that the tool runs itself to test the work. It runs before the first reviews and again whenever the work has changed. `Check: none` means there is nothing to run.
 _Avoid_: Test suite, CI, validation
 
 **Setup**:
-The optional single command named in the Plan that installs whatever the project needs before the Check can run. When present, it runs before the Baseline.
+The optional single command, named in `.pong/work.md`, that installs whatever the project needs. It runs before every Check.
 _Avoid_: Install step, bootstrap
 
-**Baseline**:
-A run of the Check on the project as it was before any changes, taken right after the Plan reaches Consensus (and after Setup, if present). If Setup or the Baseline fails, the tool pauses with an Escalation before any code is written.
-_Avoid_: Pre-check, smoke test
-
 **Escalation**:
-A pause where the user is asked to settle something the Peers couldn't. It happens when a Phase hits its turn limit without Consensus, when a Peer gives `ESCALATE`, when Setup or the Baseline fails, when a Turn fails twice, or when the user's checkout changes unexpectedly during a Run.
+A pause where the user is asked to settle something only they can. It happens when a Peer gives `ESCALATE`, when Making runs out of Turns, when Setup fails, when a Turn fails twice, or when the user's checkout changes unexpectedly during a Run. Disagreement is not an Escalation.
 _Avoid_: Deadlock, error
 
 **Ruling**:
-The user's plain-language answer to an Escalation. Every later Turn sees it. It ranks below the Brief and above the Spec.
+The user's plain-language answer to an Escalation. Every later Turn sees it. It ranks just below the Brief.
 _Avoid_: Decision, override, answer
-
-**Gate**:
-An optional pause after a Phase's Consensus where the user must approve before the next Phase starts.
-_Avoid_: Checkpoint, approval step

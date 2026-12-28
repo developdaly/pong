@@ -1,22 +1,21 @@
 #!/usr/bin/env bun
-// Pong: two Peers (Claude, Gemini) take Turns on a Brief through Spec → Plan → Implement → Test.
+// Pong: two Peers (Claude, Gemini) review the same work separately, argue out every objection, and reach a verdict.
 // Vocabulary: see GLOSSARY.md. Decisions: docs/adr/.
 import { parseArgs } from "node:util";
 import { createHash } from "node:crypto";
-import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 
-export const PHASES = ["spec", "plan", "implement", "test"] as const;
-export type Phase = (typeof PHASES)[number];
-export type Peer = "claude" | "gemini";
-export type Verdict = "APPROVE" | "CONTINUE" | "ESCALATE";
+import { applyReply, openT1, parseReply, parseWork, report, runOut, verdict, type Objection, type Peer, type Reply, type Stage, type Tests } from "./objections";
+import { buildPrompt } from "./prompts";
 
-// Turn logs and metadata: never count as deliverable edits.
-const META = [".pong/state.json", ".pong/transcript.md", ".pong/turns/"];
 // Only the user writes these; anything a Peer does to them is put back.
 const PROTECTED = [".pong/brief.md", ".pong/rulings.md"];
+// Pong's own files: never count as a Peer's edits. `.pong/work.md` does count.
+const META = [".pong/state.json", ".pong/transcript.md", ".pong/turns/", ...PROTECTED];
+const WORK = ".pong/work.md";
 
 // Commit as the user's own git identity (hosts like Vercel only deploy commits from a linked account); Pong's only if none is set.
 function author(dir: string): string[] {
@@ -24,30 +23,6 @@ function author(dir: string): string[] {
 }
 
 // ---------- pure logic (tested in pong.test.ts) ----------
-
-export function parseVerdict(out: string): { verdict: Verdict; reason: string; note: string } | null {
-  const lines = out.trimEnd().split("\n");
-  let i = lines.length - 1;
-  while (i >= 0 && !lines[i].trim()) i--;
-  if (i < 0) return null;
-  const last = lines[i].trim().replace(/^[*`_]+|[*`_]+$/g, "");
-  const m = last.match(/^VERDICT:\s*(APPROVE|CONTINUE|ESCALATE)\b\s*:?\s*(.*)$/);
-  if (!m) return null;
-  const verdict = m[1] as Verdict;
-  if (verdict === "ESCALATE" && !m[2].trim()) return null; // an Escalation needs a reason
-  return { verdict, reason: m[2].trim(), note: lines.slice(0, i).join("\n").trim().slice(-2000) };
-}
-
-// Consensus: this Turn APPROVEs without deliverable edits, and the other Peer's Turn just before it also APPROVEd.
-// Stricter than "the last edit came from the other Peer": an editor who said CONTINUE still wants more work.
-export function isConsensus(prev: { verdict: Verdict } | null, verdict: Verdict, edited: boolean): boolean {
-  return verdict === "APPROVE" && !edited && prev?.verdict === "APPROVE";
-}
-
-export function planCommands(plan: string): { setup?: string; check?: string } {
-  const get = (k: string) => plan.match(new RegExp(`^[\\s>*-]*\\**${k}\\**:\\**\\s*\`([^\`]+)\``, "mi"))?.[1].trim();
-  return { setup: get("Setup"), check: get("Check") };
-}
 
 export function slugify(brief: string, now = new Date()): string {
   const words = brief.toLowerCase().replace(/[^a-z0-9\s]/g, " ").split(/\s+/).filter(Boolean).slice(0, 5).join("-");
@@ -81,23 +56,23 @@ export function claudeConfigDir(
 }
 
 export interface PeerOpts {
-  claudeModel: string; // Spec, Plan and Test
-  claudeImplementModel?: string; // Implement; absent (Runs from before this field): claudeModel
+  claudeModel: string; // everything but Making
+  claudeImplementModel?: string; // Making; absent (Runs from before this field): claudeModel
   claudeEffort?: string; // "" or absent: the login's own effortLevel setting
   claudeConfigDir?: string;
   geminiModel?: string; // "" or undefined: agy's own default
 }
 
 // The command and environment that start a Peer. PONG_<PEER>_CMD is a test seam: a shell command standing in for the CLI.
-export function peerCommand(peer: Peer, phase: Phase, o: PeerOpts, prompt: string, env: Record<string, string | undefined> = process.env) {
+export function peerCommand(peer: Peer, stage: Stage, o: PeerOpts, prompt: string, env: Record<string, string | undefined> = process.env) {
   const override = env[`PONG_${peer.toUpperCase()}_CMD`];
   const cmd = override
     ? ["sh", "-c", override]
     : peer === "claude"
-      ? ["claude", "-p", "--dangerously-skip-permissions", "--model", (phase === "implement" && o.claudeImplementModel) || o.claudeModel,
+      ? ["claude", "-p", "--dangerously-skip-permissions", "--model", (stage === "making" && o.claudeImplementModel) || o.claudeModel,
           ...(o.claudeEffort ? ["--effort", o.claudeEffort] : [])]
       : // Gemini runs through Antigravity's `agy` (Google sign-in), which takes the prompt only as an argument.
-        // shortcut: macOS caps arguments at ~1 MB; prompts here stay far below that (diffs are cut at 30k).
+        // shortcut: macOS caps arguments at ~1 MB; prompts here stay far below that (no diffs are pasted in).
         ["agy", "--dangerously-skip-permissions", ...(o.geminiModel ? ["--model", o.geminiModel] : []), `--print=${prompt}`];
   const childEnv = peer === "claude" && o.claudeConfigDir ? { ...env, CLAUDE_CONFIG_DIR: o.claudeConfigDir } : env;
   return { cmd, env: childEnv, viaArg: !override && peer === "gemini" };
@@ -109,12 +84,25 @@ export function isDeliverable(file: string): boolean {
 
 // ---------- shell helpers ----------
 
-function git(cwd: string, ...args: string[]): string {
-  const r = Bun.spawnSync(["git", "-C", cwd, ...args], { stdout: "pipe", stderr: "pipe" });
+const git = (cwd: string, ...args: string[]) => gitWith(process.env, cwd, ...args);
+function gitWith(env: Record<string, string | undefined>, cwd: string, ...args: string[]): string {
+  const r = Bun.spawnSync(["git", "-C", cwd, ...args], { env, stdout: "pipe", stderr: "pipe" });
   if (r.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr.toString().trim()}`);
   return r.stdout.toString().replace(/\n$/, "");
 }
 const lines = (s: string) => s.split("\n").filter(Boolean);
+const succeeds = (cwd: string, ...args: string[]) => Bun.spawnSync(["git", "-C", cwd, ...args], { stdout: "ignore", stderr: "ignore" }).exitCode === 0;
+
+// Where the current branch left the default branch: the nearest merge base, so a stale local or remote default
+// branch can't widen the range. HEAD when no default branch can be found.
+export function forkPoint(root: string): string {
+  const remote = succeeds(root, "rev-parse", "-q", "--verify", "origin/HEAD") ? [git(root, "rev-parse", "--abbrev-ref", "origin/HEAD")] : [];
+  const bases = [...remote, ...remote.map((b) => b.replace(/^origin\//, "")), "main", "master"]
+    .filter((ref) => succeeds(root, "merge-base", "HEAD", ref))
+    .map((ref) => git(root, "merge-base", "HEAD", ref))
+    .map((sha) => ({ sha, commits: Number(git(root, "rev-list", "--count", `${sha}..HEAD`)) }));
+  return bases.sort((x, y) => x.commits - y.commits)[0]?.sha ?? git(root, "rev-parse", "HEAD");
+}
 
 function runCommand(cmd: string, cwd: string, timeoutMs: number): { ok: boolean; output: string } {
   console.log(c.dim(`  $ ${cmd}`));
@@ -146,24 +134,25 @@ interface State {
   brief: string;
   slug: string;
   copies: string[];
-  phase: number; // index into PHASES; 4 = done
-  turnInPhase: number;
+  peers?: PeerOpts; // the account and models the Run started with; a resume keeps them (absent in Runs from before this field)
+  stage: Stage;
+  turnInStage: number;
   turnCount: number;
-  nextPeer: Peer;
-  prev: { peer: Peer; verdict: Verdict } | null;
+  nextPeer: Peer; // in the exchange
+  base: string; // where the branch left the default branch; reviewers read from here
+  runStart: string; // the worktree's HEAD once the Run was set up
+  objections: Objection[];
+  tests: Tests;
+  testsDue?: boolean; // set until a run of the tests has finished, so a killed Run does it again
+  firstCheck?: string; // the Check as first run; the report says so if a Peer changed it
+  checked: Partial<Record<Peer, string>>; // each first review's own account of what it checked
   notes: Partial<Record<Peer, string>>;
-  lastTurn: { base: string; head: string } | null;
-  phaseStart: string;
-  checkOutput: string; // last failing Check/Baseline output, shown to the next Turn
-  turnsPerPhase: Partial<Record<Phase, number>>;
+  lastTurn: { base: string; edited: boolean } | null; // in the exchange
   rulings: number;
   pending: string | null; // an Escalation waiting for a Ruling
-  lastCheck: string;
-  peers?: PeerOpts; // the account and models the Run started with; a resume keeps them (absent in Runs from before this field)
 }
 
 interface Opts extends PeerOpts {
-  gate: boolean;
   maxTurns: number;
   timeoutMs: number;
 }
@@ -179,7 +168,11 @@ export function resumePeers(saved: PeerOpts | undefined, current: PeerOpts, expl
 }
 
 const describePeers = (p: PeerOpts) =>
-  `claude: ${p.claudeModel} (implement: ${p.claudeImplementModel || p.claudeModel}), effort ${p.claudeEffort || "from the login's settings"}, login ${p.claudeConfigDir ?? "~/.claude (claude's default)"} · gemini: ${p.geminiModel || "agy's default"}`;
+  `claude: ${p.claudeModel} (Making: ${p.claudeImplementModel || p.claudeModel}), effort ${p.claudeEffort || "from the login's settings"}, login ${p.claudeConfigDir ?? "~/.claude (claude's default)"} · gemini: ${p.geminiModel || "agy's default"}`;
+
+const other = (peer: Peer): Peer => (peer === "claude" ? "gemini" : "claude");
+const label = (stage: Stage) => (stage === "review" ? "first review" : stage);
+interface TurnResult { reply: Reply; base: string; out: string; err: string }
 
 class Run {
   constructor(public root: string, public wt: string, public runsRoot: string, public st: State, public opts: Opts) {}
@@ -227,60 +220,27 @@ class Run {
   }
 
   prompt(peer: Peer): string {
-    const phase = PHASES[this.st.phase];
-    const { check } = planCommands(this.read(".pong/plan.md"));
-    const other: Peer = peer === "claude" ? "gemini" : "claude";
-    const goal: Record<Phase, string> = {
-      spec: "Read the codebase and the Brief. Write or improve `.pong/spec.md`: the change to this codebase that fulfils the Brief, what is in and out of scope, and acceptance criteria anyone can check. Change no file other than `.pong/spec.md`.",
-      plan: "Write or improve `.pong/plan.md`: how to carry out the Spec in this codebase, as steps naming the files they touch. It must contain these lines in exactly this form:\n\nCheck: `<one shell command that runs the project's existing tests plus the new ones and exits 0 on success>`\nSetup: `<one shell command that installs dependencies>` (leave this line out if nothing needs installing)\n\nThe Check must pass on the project as it is today. Change no file other than `.pong/plan.md`.",
-      implement: `Change the code to carry out the Plan and satisfy the Spec. Before this Phase can end, Pong runs the Check (\`${check}\`) itself and it must pass. Do not edit \`.pong/spec.md\` or \`.pong/plan.md\`.`,
-      test: `Make sure every acceptance criterion in the Spec is covered by an automated test that runs under the Check (\`${check}\`). Add the missing tests, run the Check yourself, and fix what fails. Before this Phase can end, Pong runs the Check itself and it must pass. Do not edit \`.pong/spec.md\` or \`.pong/plan.md\`.`,
-    };
     // Each CLI auto-loads its own file; pass the rest so both Peers see the same rules (ADR 0001).
     const autoLoaded = peer === "claude" ? "CLAUDE.md" : ""; // which files agy auto-loads isn't documented; send it all three
     const instructions = ["CLAUDE.md", "GEMINI.md", "AGENTS.md"]
       .filter((f) => f !== autoLoaded && this.read(f))
       .map((f) => `## ${f}\n\n${this.read(f)}`)
       .join("\n\n");
-    let diff = "";
-    if (this.st.lastTurn) {
-      diff = git(this.wt, "diff", this.st.lastTurn.base, this.st.lastTurn.head, "--", ".", ...META.map((m) => `:(exclude)${m}`));
-      if (diff.length > 30000) diff = diff.slice(0, 30000) + "\n… (diff truncated)";
-    }
-    const section = (title: string, body: string) => (body.trim() ? `\n\n# ${title}\n\n${body.trim()}` : "");
-
-    return `You are one of two Peers in a Pong Run: two AI models take Turns on the same work until both agree it is done. Both Peers have the same rights. You may edit anything the current Phase allows.
-
-Current Phase: ${phase} (${this.st.phase + 1} of 4: spec → plan → implement → test). This is Turn ${this.st.turnInPhase + 1} of at most ${this.opts.maxTurns} in this Phase.
-
-## Order of authority
-1. Brief: the user's request, word for word.
-2. Rulings: the user's answers to earlier Escalations.
-3. Spec (\`.pong/spec.md\`)
-4. Plan (\`.pong/plan.md\`)
-These Pong rules override any project instructions that conflict with them.
-
-## This Phase
-${goal[phase]}
-
-## Rules
-- Work only inside the current directory.
-- Run no git command that changes history or branches (commit, reset, checkout, switch, stash, rebase, merge, push). Pong commits after your Turn.
-- Never edit \`.pong/brief.md\`, \`.pong/rulings.md\`, \`.pong/state.json\`, \`.pong/transcript.md\` or \`.pong/turns/\`.
-- Don't edit just to leave your mark. If the work already does what this Phase needs, APPROVE it without changing anything.
-- If only the user can settle something (the Brief is ambiguous, an earlier Phase got something wrong, the work is impossible), ESCALATE.
-
-## Ending your Turn
-End your reply with a short note to the other Peer (what you changed and why, what is still open), then a last line that is exactly one of:
-VERDICT: APPROVE
-VERDICT: CONTINUE
-VERDICT: ESCALATE: <one-line reason>
-APPROVE means this Phase's work is done as it stands now. Write nothing after the VERDICT line.${section("Brief", this.read(".pong/brief.md"))}${section("Rulings", this.read(".pong/rulings.md").replace(/^# Rulings\s*/, ""))}${section("Spec", this.read(".pong/spec.md"))}${section("Plan", phase === "spec" ? "" : this.read(".pong/plan.md"))}${section(`Note from the other Peer (${other}) after its last Turn`, this.st.notes[other] ?? "")}${section("Changes made in the last Turn", diff)}${section("Last failing Check output", this.st.checkOutput)}${section("Project instructions", instructions)}
-`;
+    const head = git(this.wt, "rev-parse", "HEAD");
+    const { stage, lastTurn, notes } = this.st;
+    return buildPrompt({
+      stage: stage as Exclude<Stage, "tests">, peer, instructions,
+      turn: this.st.turnInStage + 1, maxTurns: this.opts.maxTurns,
+      brief: this.read(".pong/brief.md"), rulings: this.read(".pong/rulings.md").replace(/^# Rulings\s*/, ""), work: this.read(WORK),
+      range: succeeds(this.wt, "diff", "--quiet", this.st.base, head, "--", ".", ":(exclude).pong") ? null : { base: this.st.base, head },
+      tests: this.st.tests, objections: this.st.objections,
+      lastChange: lastTurn?.edited ? { base: lastTurn.base, head } : null,
+      note: (stage === "making" ? notes[peer] : notes[other(peer)])?.slice(-2000) ?? "",
+    });
   }
 
   async runPeer(peer: Peer, prompt: string): Promise<{ ok: boolean; out: string; err: string; why?: string }> {
-    const { cmd, env, viaArg } = peerCommand(peer, PHASES[this.st.phase], this.opts, prompt);
+    const { cmd, env, viaArg } = peerCommand(peer, this.st.stage, this.opts, prompt);
     const proc = Bun.spawn(cmd, { cwd: this.wt, env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
     proc.stdin.write(viaArg ? "" : prompt);
     proc.stdin.end();
@@ -301,189 +261,260 @@ APPROVE means this Phase's work is done as it stands now. Write nothing after th
     return { ok: true, out, err };
   }
 
-  log(name: string, body: string) {
-    mkdirSync(this.p(".pong/turns"), { recursive: true });
-    writeFileSync(this.p(`.pong/turns/${name}.md`), body);
+  // dir: the worktree's .pong, or the record folder for what the other Peer must not see.
+  log(name: string, body: string, dir = this.p(".pong")) {
+    mkdirSync(join(dir, "turns"), { recursive: true });
+    writeFileSync(join(dir, "turns", `${name}.md`), body);
   }
 
   async escalate(reason: string): Promise<void> {
     this.st.pending = reason;
-    this.commit(`pong: escalation (${PHASES[this.st.phase] ?? "done"})\n\n${reason}`);
+    this.commit(`pong: escalation (${label(this.st.stage)})\n\n${reason}`);
     console.log(`\n${c.yellow(c.bold("⚠ Escalation"))}: ${reason}`);
     for (const peer of ["claude", "gemini"] as Peer[])
       if (this.st.notes[peer]) console.log(`\n${c.bold(`${peer}'s last note:`)}\n${this.st.notes[peer]!.slice(-1200)}`);
-    const stat = git(this.wt, "diff", "--stat", this.st.phaseStart, "HEAD", "--", ".", ...META.map((m) => `:(exclude)${m}`));
-    if (stat) console.log(`\n${c.bold("Changes in this Phase:")}\n${stat}`);
-    if (this.st.checkOutput) console.log(`\n${c.bold("Check output:")}\n${this.st.checkOutput.slice(-2000)}`);
+    const stat = git(this.wt, "diff", "--stat", this.st.runStart, "HEAD", "--", ".", ...META.map((m) => `:(exclude)${m}`));
+    if (stat) console.log(`\n${c.bold("Changes in this Run:")}\n${stat}`);
+    if (this.st.tests.state === "failed") console.log(`\n${c.bold("Test output:")}\n${this.st.tests.output.slice(-2000)}`);
     const answer = await ask(`\n${c.bold("Your Ruling")} (blank = pause, "abort" = end the Run): `);
     if (!answer) {
       console.log(`Paused. Resume with: pong --resume ${this.st.slug}`);
       process.exit(0);
     }
-    if (answer.toLowerCase() === "abort") return this.finish(true);
+    if (answer.toLowerCase() === "abort") return this.finish("Aborted");
     this.st.rulings++;
-    appendFileSync(this.p(".pong/rulings.md"), `\n## Ruling ${this.st.rulings} (${PHASES[this.st.phase]}): ${reason}\n\n${answer}\n`);
+    appendFileSync(this.p(".pong/rulings.md"), `\n## Ruling ${this.st.rulings} (${label(this.st.stage)}): ${reason}\n\n${answer}\n`);
     this.st.pending = null;
-    this.st.turnInPhase = 0;
-    this.st.prev = null;
+    this.st.turnInStage = 0;
     this.commit(`pong: ruling ${this.st.rulings}`);
   }
 
   // A Turn, retried once after a failure (ADR 0002 rollback). Returns null if it failed twice.
-  async turn(peer: Peer) {
+  // The Opening keeps only work.md and a first review keeps nothing. That is done by putting edits back, not with the
+  // CLIs' permission settings: agy drops the whole Turn when one command is refused.
+  async turn(peer: Peer, n = this.st.turnInStage + 1): Promise<TurnResult | null> {
+    const { stage } = this.st;
+    console.log(`\n${c.bold(`▶ ${label(stage)} · Turn ${n} · ${peer}`)}`);
     const failures: [string, string][] = []; // written only after the last rollback, which would clean them away
-    const writeFailures = () => failures.forEach(([name, body]) => this.log(name, body));
+    const writeFailures = () => failures.forEach(([name, body]) => this.log(name, body, stage === "review" ? `${this.wt}.record` : undefined));
     for (let attempt = 1; attempt <= 2; attempt++) {
       const base = git(this.wt, "rev-parse", "HEAD");
       const protectedFiles = PROTECTED.map((f) => [f, this.read(f)] as const);
       const res = await this.runPeer(peer, this.prompt(peer));
-      const parsed = res.ok ? parseVerdict(res.out) : null;
-      const why = res.why ?? (parsed ? undefined : "gave no valid VERDICT line");
+      const reply = res.ok ? parseReply(res.out, stage) : "";
+      const needsWork = stage !== "review" && typeof reply !== "string" && reply.end !== "ESCALATE";
+      const why = res.why ?? (typeof reply === "string" ? reply : needsWork && !parseWork(this.read(WORK)) ? `left ${WORK} without a readable Exists or Check line` : "");
       if (!why) {
+        if (stage === "opening" || stage === "review") {
+          const work = this.read(WORK);
+          this.rollback(base);
+          if (stage === "opening" && work) writeFileSync(this.p(WORK), work);
+        }
         for (const [f, body] of protectedFiles) writeFileSync(this.p(f), body);
         writeFailures();
-        return { ...parsed!, base, out: res.out, err: res.err };
+        return { reply: reply as Reply, base, out: res.out, err: res.err };
       }
       console.log(c.red(`\n✗ ${peer}'s Turn failed (${why}), attempt ${attempt} of 2`));
       this.rollback(base);
       this.st.turnCount++;
-      failures.push([`${String(this.st.turnCount).padStart(3, "0")}-${PHASES[this.st.phase]}-${peer}-failed`, `${why}\n\n## stdout\n\n${res.out}\n\n## stderr\n\n${res.err}`]);
+      failures.push([`${String(this.st.turnCount).padStart(3, "0")}-${stage}-${peer}-failed`, `${why}\n\n## stdout\n\n${res.out}\n\n## stderr\n\n${res.err}`]);
     }
     writeFailures();
     return null;
   }
 
+  async failedTwice(peer: Peer) {
+    this.commit(`pong: ${peer}'s Turn failed twice`);
+    await this.escalate(`${peer}'s Turn failed twice (see ${this.st.stage === "review" ? `${this.wt}.record` : ".pong"}/turns/)`);
+  }
+
+  // The Turn's log and its transcript entry. `did` is one line; the Pong band shows it.
+  logTurn(peer: Peer, t: TurnResult, edits: string[], did = "", n = this.st.turnInStage + 1) {
+    const { stage } = this.st;
+    const { end, reason, body, note } = t.reply;
+    this.st.turnCount++;
+    this.log(`${String(this.st.turnCount).padStart(3, "0")}-${stage}-${peer}`, `## stdout\n\n${t.out}\n\n## stderr\n\n${t.err}`);
+    const text = [did, body.replace(/^###(?= )/gm, "####")].filter(Boolean).join("\n\n"); // "### " starts a Turn
+    appendFileSync(
+      this.p(".pong/transcript.md"),
+      `\n### ${label(stage)} · Turn ${n} · ${peer} → ${end}${reason ? `: ${reason}` : ""}\n\nEdited: ${edits.join(", ") || "nothing"}\n\n${text}\n`,
+    );
+    this.st.notes[peer] = note;
+    console.log(`\n  ${end === "ESCALATE" ? c.yellow(`${peer}: ${end}`) : `${peer}: ${end}`}${reason ? ` (${reason})` : ""} · edited ${edits.length} file(s)${did ? ` · ${did}` : ""}`);
+  }
+
+  // Ends a Turn that may have edited files: commits it.
+  commitTurn(peer: Peer, t: TurnResult, edits: string[], did?: string) {
+    this.logTurn(peer, t, edits, did);
+    this.st.turnInStage++;
+    this.commit(`pong: ${label(this.st.stage)} turn ${this.st.turnInStage} ${peer}: ${t.reply.end}\n\n${t.reply.reason || t.reply.note.slice(-500)}`);
+  }
+
+  enter(stage: Stage) {
+    this.st.stage = stage;
+    this.st.turnInStage = 0;
+  }
+
+  // Why the user has to look at their own checkout, if it changed since `snap`.
+  checkoutChange(snap: string, during: string): string | null {
+    const after = this.checkoutSnapshot();
+    if (after === snap) return null;
+    const before = new Set(lines(snap));
+    const changed = lines(after).slice(0, -1).filter((l) => !before.has(l)); // last line is the diff hash
+    return `Your checkout at ${this.root} changed during ${during}. Pong has not reverted it. Changed: ${changed.join(", ") || "file contents"}`;
+  }
+
   async loop() {
     if (this.st.pending) await this.escalate(this.st.pending);
-    while (this.st.phase < PHASES.length) {
-      const phase = PHASES[this.st.phase];
-      if (this.st.turnInPhase >= this.opts.maxTurns) {
-        await this.escalate(`No Consensus after ${this.opts.maxTurns} Turns in ${phase}`);
-        continue;
-      }
-      const peer = this.st.nextPeer;
-      console.log(`\n${c.bold(`▶ ${phase} · Turn ${this.st.turnInPhase + 1} · ${peer}`)}`);
-      const snap = this.checkoutSnapshot();
-      const t = await this.turn(peer);
-      if (!t) {
-        this.commit(`pong: ${peer}'s Turn failed twice`);
-        await this.escalate(`${peer}'s Turn failed twice (see .pong/turns/)`);
-        continue;
-      }
-
-      const edits = this.deliverableEdits(t.base);
-      let verdict: Verdict = t.verdict;
-      let consensus = isConsensus(this.st.prev, verdict, edits.length > 0);
-      this.st.checkOutput = "";
-      if (consensus && (phase === "implement" || phase === "test")) {
-        const { check } = planCommands(this.read(".pong/plan.md"));
-        const r = check ? runCommand(check, this.wt, this.opts.timeoutMs) : { ok: false, output: "The Plan names no Check." };
-        this.st.lastCheck = r.ok ? `passed: ${check}` : `failed: ${check}`;
-        if (!r.ok) {
-          console.log(c.red("  Check failed: Consensus withheld, the Turn counts as CONTINUE"));
-          consensus = false;
-          verdict = "CONTINUE";
-          this.st.checkOutput = r.output;
-        }
-      }
-
-      this.st.turnCount++;
-      this.log(`${String(this.st.turnCount).padStart(3, "0")}-${phase}-${peer}`, `## stdout\n\n${t.out}\n\n## stderr\n\n${t.err}`);
-      appendFileSync(
-        this.p(".pong/transcript.md"),
-        `\n### ${phase} · Turn ${this.st.turnInPhase + 1} · ${peer} → ${verdict}${t.reason ? `: ${t.reason}` : ""}\n\nEdited: ${edits.join(", ") || "nothing"}\n\n${t.note}\n`,
-      );
-      this.st.notes[peer] = t.note;
-      this.st.prev = { peer, verdict };
-      this.st.turnInPhase++;
-      this.st.turnsPerPhase[phase] = (this.st.turnsPerPhase[phase] ?? 0) + 1;
-      this.st.nextPeer = peer === "claude" ? "gemini" : "claude";
-      this.commit(`pong: ${phase} turn ${this.st.turnInPhase} ${peer}: ${verdict}\n\n${t.reason || t.note.slice(-500)}`);
-      this.st.lastTurn = { base: t.base, head: git(this.wt, "rev-parse", "HEAD") };
-      const colour = verdict === "APPROVE" ? c.green : verdict === "ESCALATE" ? c.yellow : (s: string) => s;
-      console.log(`\n  ${colour(`${peer}: ${verdict}`)}${t.reason ? ` (${t.reason})` : ""} · edited ${edits.length} file(s)`);
-
-      const after = this.checkoutSnapshot();
-      if (after !== snap) {
-        const before = new Set(lines(snap));
-        const changed = lines(after).slice(0, -1).filter((l) => !before.has(l)); // last line is the diff hash
-        await this.escalate(`Your checkout at ${this.root} changed during ${peer}'s Turn. Pong has not reverted it. Changed: ${changed.join(", ") || "file contents"}`);
-        continue;
-      }
-      if (verdict === "ESCALATE") {
-        await this.escalate(`${peer}: ${t.reason}`);
-        continue;
-      }
-      if (consensus) await this.advance();
-    }
-    await this.finish(false);
-  }
-
-  async advance() {
-    const phase = PHASES[this.st.phase];
-    console.log(c.green(c.bold(`\n✓ Consensus on ${phase}`)));
-    if (phase === "plan") {
-      const { setup, check } = planCommands(this.read(".pong/plan.md"));
-      if (!check) {
-        this.st.prev = null;
-        return this.escalate("The Plan reached Consensus but names no Check in the form Check: `<command>`");
-      }
-      this.nextPhase();
-      console.log(c.bold("\nBaseline"));
-      const s = setup ? runCommand(setup, this.wt, this.opts.timeoutMs) : { ok: true, output: "" };
-      const b = s.ok ? runCommand(check, this.wt, this.opts.timeoutMs) : s;
-      this.commit("pong: baseline");
-      if (!b.ok) {
-        this.st.checkOutput = b.output;
-        return this.escalate(`${s.ok ? "The Baseline Check" : "Setup"} failed on the unchanged code (\`${s.ok ? check : setup}\`). Your Ruling tells the Peers how to treat this; the Run then goes on to implement.`);
-      }
-      console.log(c.green("  Baseline passed"));
-    } else {
-      this.nextPhase();
-      this.commit(`pong: consensus on ${phase}`);
-    }
-    if (this.opts.gate && this.st.phase < PHASES.length) {
-      const a = await ask(`Gate: start ${PHASES[this.st.phase]}? [Y/n] `);
-      if (a.toLowerCase().startsWith("n")) {
-        console.log(`Paused. Resume with: pong --resume ${this.st.slug}`);
-        process.exit(0);
-      }
+    for (;;) {
+      if (this.st.testsDue) await this.runTests();
+      else if (this.st.stage === "opening" || this.st.stage === "making") await this.prepare();
+      else if (this.st.stage === "tests") {
+        this.enter("review");
+        await this.runTests();
+      } else if (this.st.stage === "review") await this.firstReviews();
+      else await this.exchange();
     }
   }
 
-  nextPhase() {
-    this.st.phase++;
-    this.st.turnInPhase = 0;
-    this.st.prev = null;
-    this.st.nextPeer = "claude"; // Claude opens every Phase
-    this.st.notes = {};
-    this.st.checkOutput = "";
-    this.st.phaseStart = git(this.wt, "rev-parse", "HEAD");
+  // One Turn of the Opening or of Making, both Claude's.
+  async prepare() {
+    const opening = this.st.stage === "opening";
+    if (!opening && this.st.turnInStage >= this.opts.maxTurns) return this.escalate(`Making isn't finished after ${this.opts.maxTurns} Turns`);
+    const snap = this.checkoutSnapshot();
+    const t = await this.turn("claude");
+    if (!t) return this.failedTwice("claude");
+    const done = t.reply.end === "DONE";
+    if (!opening && done) writeFileSync(this.p(WORK), this.read(WORK).replace(/^([\s>*`-]*Exists\**:\**\s*)no\b/im, "$1yes"));
+    this.commitTurn("claude", t, this.deliverableEdits(t.base));
+    if (done) {
+      const work = this.read(WORK);
+      if (opening) console.log(`\n${c.bold("What this Run will review:")}\n${work.trim()}\n${c.dim(`Wrong? Press Ctrl-C, then: pong --abort ${this.st.slug}`)}`);
+      this.enter(opening && !parseWork(work)!.exists ? "making" : "tests");
+      this.st.notes = {};
+      this.commit(`pong: start ${this.st.stage}`);
+    }
+    const moved = this.checkoutChange(snap, "claude's Turn");
+    if (moved) await this.escalate(moved);
+    if (t.reply.end === "ESCALATE") await this.escalate(`claude: ${t.reply.reason}`);
   }
 
-  async finish(aborted: boolean): Promise<never> {
+  // Setup, then the Check. A failure opens T1, a pass closes it. Setup runs every time, because a fix may have added
+  // a dependency. Files the commands write are put back, so they never land on the branch or count as a Peer's edit.
+  async runTests() {
+    const { check, setup } = parseWork(this.read(WORK))!;
+    const t1 = this.st.objections.find((o) => o.id === "T1");
+    this.st.firstCheck ??= check ? `\`${check}\`` : "none";
+    if (!check) {
+      this.st.testsDue = false;
+      this.st.tests = { state: "none", cmd: "", output: "" };
+      if (t1 && !t1.result) t1.result = "fixed"; // the fix was to say there is nothing to run; the other Peer sees that edit
+      return this.commit("pong: no tests to run");
+    }
+    this.st.testsDue = true;
+    this.commit("pong: run tests");
+    const head = git(this.wt, "rev-parse", "HEAD");
+    console.log(c.bold("\nTests"));
+    const s = setup ? runCommand(setup, this.wt, this.opts.timeoutMs) : { ok: true, output: "" };
+    const r = s.ok ? runCommand(check, this.wt, this.opts.timeoutMs) : s;
+    const cmd = s.ok ? check : setup!;
+    this.rollback("HEAD");
+    this.st.testsDue = false;
+    this.st.tests = { state: r.ok ? "passed" : "failed", cmd, output: r.output, at: r.ok ? head : this.st.tests.at };
+    if (!r.ok) openT1(this.st.objections, cmd, s.ok ? "Check" : "Setup");
+    else if (t1) t1.result = "fixed";
+    console.log(r.ok ? c.green("  Tests passed") : c.red("  Tests failed"));
+    this.commit(`pong: tests ${this.st.tests.state}`);
+    if (!s.ok) await this.escalate(`Setup failed (\`${setup}\`). Your Ruling tells the Peers how to treat this.`);
+  }
+
+  // Both first reviews, as one step. The first must not reach the worktree in any form until the second is finished,
+  // because a Peer can read .pong/. So it stays in memory, and if either fails or escalates both are done again.
+  async firstReviews() {
+    const snap = this.checkoutSnapshot();
+    const done: [Peer, TurnResult][] = [];
+    for (const peer of ["claude", "gemini"] as Peer[]) {
+      const t = await this.turn(peer, 1);
+      if (!t) return this.failedTwice(peer);
+      if (t.reply.end === "ESCALATE") return this.escalate(`${peer}: ${t.reply.reason}`);
+      done.push([peer, t]);
+    }
+    for (const [peer, t] of done) {
+      this.logTurn(peer, t, [], this.settle(peer, t.reply).did, 1);
+      this.st.checked[peer] = t.reply.note;
+    }
+    const open = this.st.objections.filter((o) => !o.result);
+    this.st.nextPeer = open.length && open.every((o) => o.by === "claude") ? "gemini" : "claude";
+    this.enter("exchange");
+    this.commit("pong: first reviews");
+    const moved = this.checkoutChange(snap, "the first reviews");
+    if (moved) await this.escalate(moved);
+  }
+
+  // Applies a reply to the objections, with a line on what it did.
+  settle(peer: Peer, reply: Reply) {
+    const { raised, applied, ignored } = applyReply(this.st.objections, peer, reply);
+    const did = [
+      raised.length ? `Raised ${raised.join(", ")}.` : "",
+      applied.length ? `Answered ${applied.map((a) => `${a.id} ${a.kind}`).join(", ")}.` : "",
+      ignored.length ? `Ignored, doesn't apply: ${ignored.join("; ")}.` : "",
+    ].filter(Boolean).join(" ");
+    return { applied, did };
+  }
+
+  // The work differs from what the Check last passed on (or it never passed).
+  needsTests(): boolean {
+    const { at } = this.st.tests;
+    if (!parseWork(this.read(WORK))!.check) return false;
+    return !at || !succeeds(this.wt, "diff", "--quiet", at, "HEAD", "--", ".", ...META.map((m) => `:(exclude)${m}`));
+  }
+
+  // One step of the exchange: a Turn, or a run of the tests, or the verdict. It is over when nothing is open and the
+  // last Turn changed nothing, so both Peers have seen the final state.
+  async exchange() {
+    const { objections, lastTurn } = this.st;
+    if (!objections.some((o) => !o.result) && !lastTurn?.edited) {
+      if (this.needsTests()) return this.runTests(); // a failure opens T1, and the exchange goes on
+      return this.finish(verdict(objections));
+    }
+    if (this.st.turnInStage >= this.opts.maxTurns) {
+      const t1Open = objections.some((o) => o.id === "T1" && !o.result);
+      if (!t1Open && this.needsTests()) return this.runTests(); // the verdict needs a result; then back here
+      runOut(objections);
+      return this.finish(verdict(objections), lastTurn?.edited);
+    }
+
+    const peer = this.st.nextPeer;
+    const snap = this.checkoutSnapshot();
+    const t = await this.turn(peer);
+    if (!t) return this.failedTwice(peer);
+    let { applied, did } = this.settle(peer, t.reply);
+    let edits = this.deliverableEdits(t.base);
+    if (edits.length && !applied.some((a) => a.kind === "FIXED")) {
+      did = `${did} Threw away edits to ${edits.join(", ")}: no objection was answered FIXED.`.trim();
+      this.rollback(t.base);
+      edits = [];
+    }
+    this.st.nextPeer = other(peer);
+    this.st.lastTurn = { base: t.base, edited: edits.length > 0 };
+    this.st.testsDue = applied.some((a) => a.id === "T1");
+    this.commitTurn(peer, t, edits, did);
+    if (this.st.testsDue) await this.runTests(); // straight away; a pass closes T1
+    const moved = this.checkoutChange(snap, `${peer}'s Turn`);
+    if (moved) await this.escalate(moved);
+    if (t.reply.end === "ESCALATE") await this.escalate(`${peer}: ${t.reply.reason}`);
+  }
+
+  async finish(title: string, unseen = false): Promise<never> {
     const branch = `pong/${this.st.slug}`;
     const record = `${this.wt}.record`;
-    const summary = `# Pong Run ${aborted ? "aborted" : "complete"}
-
-**Brief:** ${this.st.brief}
-
-**Branch:** \`${branch}\`
-
-| Phase | Turns |
-|---|---|
-${PHASES.map((p) => `| ${p} | ${this.st.turnsPerPhase[p] ?? 0} |`).join("\n")}
-
-**Rulings:** ${this.st.rulings}${this.st.rulings ? " (see rulings.md)" : ""}
-
-**Last Check:** ${this.st.lastCheck || "not run"}
-
-**Review:** \`git log ${branch}\` and \`git diff HEAD...${branch}\`. Squash-merge for a clean history. The Spec (spec.md) says what was built and how to tell it works.
-
-**Record:** \`${record}\`
-`;
+    const { brief, objections, tests, checked, rulings } = this.st;
+    const check = parseWork(this.read(WORK))?.check;
+    const now = check ? `\`${check}\`` : "none", first = this.st.firstCheck;
+    const checkChange = first && first !== now ? `${first} → ${now}` : undefined;
+    const summary = report({ title, brief, objections, tests, checked, rulings, branch, record, unseen, checkChange });
     writeFileSync(this.p(".pong/summary.md"), summary);
-    this.commit(`pong: run ${aborted ? "aborted" : "complete"}`);
+    this.commit(`pong: ${title.toLowerCase()}`);
     cpSync(this.p(".pong"), record, { recursive: true });
     git(this.wt, "rm", "-r", "-q", "--cached", ".pong");
     git(this.wt, ...author(this.wt), "commit", "-q", "--no-verify", "-m", "pong: remove .pong before handoff");
@@ -526,18 +557,42 @@ async function ensureRepo(cwd: string, mayCreate: boolean): Promise<string> {
   return root!;
 }
 
+// A commit of HEAD plus the user's uncommitted changes, made through a copy of the index, so their checkout and
+// staged files are never touched. --copy files stay out: they are never committed.
+export function commitUncommitted(root: string, copies: string[]): string {
+  const dir = mkdtempSync(join(tmpdir(), "pong-index-"));
+  try {
+    const index = resolve(root, git(root, "rev-parse", "--git-path", "index"));
+    const env = { ...process.env, GIT_INDEX_FILE: join(dir, "index") };
+    if (existsSync(index)) cpSync(index, env.GIT_INDEX_FILE);
+    gitWith(env, root, "add", "-A");
+    if (copies.length) gitWith(env, root, "reset", "-q", "--", ...copies);
+    const tree = gitWith(env, root, "write-tree");
+    return git(root, ...author(root), "commit-tree", tree, "-p", "HEAD", "-m", "pong: your uncommitted changes");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 
 const USAGE = `Usage, from your project's folder (Pong creates a git repo there if it has none):
-  pong "<Brief>" [--gate] [--max-turns 8] [--turn-timeout 20] [--copy <file>]... [--claude-model claude-sonnet-5-5]
+  pong "<Brief>" [--max-turns 8] [--turn-timeout 20] [--copy <file>]... [--claude-model claude-sonnet-5-5]
     [--claude-implement-model claude-opus-5-5] [--claude-effort medium] [--claude-config-dir <dir>] [--gemini-model gemini-4-neon-high]
   pong --resume <slug> [--claude-model <id>] [--claude-implement-model <id>] [--claude-effort <level>] [--claude-config-dir <dir>] [--gemini-model <name>]
   pong --abort <slug>
 
+The Brief says what to review and what to judge it against, for example:
+  pong "Review docs/specs/search.md"
+  pong "Review this branch against docs/specs/search.md"
+  pong "Build docs/plans/search.md"
+A Run ends Ready, Split (the Peers disagree on something blocking) or Not ready.
+
 Both Peers use your existing sign-ins, no API keys: claude (Claude login) and agy (Antigravity, Google login).
 The claude Peer signs in from --claude-config-dir, else $CLAUDE_CONFIG_DIR, else ~/.claude-personal if it
 exists, else claude's default (~/.claude).
---claude-model is used in Spec, Plan and Test; --claude-implement-model in Implement, where the heavy work is.
+--max-turns applies to Making (when the work has to be built first) and to the exchange separately.
+--claude-implement-model is used in Making, where the heavy work is; --claude-model everywhere else.
 --claude-effort is low, medium, high, xhigh or max; --claude-effort "" uses the login's own effortLevel setting.
 --gemini-model takes a name from \`agy models\`; the default is Gemini 4 Neon (High), and --gemini-model ""
 uses agy's own default.
@@ -547,7 +602,6 @@ async function main() {
   const { values: v, positionals } = parseArgs({
     allowPositionals: true,
     options: {
-      gate: { type: "boolean", default: false },
       "max-turns": { type: "string", default: "8" },
       "turn-timeout": { type: "string", default: "20" },
       copy: { type: "string", multiple: true, default: [] },
@@ -566,7 +620,6 @@ async function main() {
   const brief = positionals.join(" ").trim();
   if (v.help || (!brief && !v.resume && !v.abort)) return console.log(USAGE);
   const opts: Opts = {
-    gate: v.gate!,
     maxTurns: Number(v["max-turns"]),
     timeoutMs: Number(v["turn-timeout"]) * 60_000,
     claudeModel: v["claude-model"] || "claude-sonnet-5-5",
@@ -595,31 +648,38 @@ async function main() {
       const runs = existsSync(runsRoot) ? readdirSync(runsRoot).filter((d) => !d.endsWith(".record")) : [];
       throw new Error(`No paused Run "${existing}". Runs for this project: ${runs.join(", ") || "none"}`);
     }
-    const st: State = JSON.parse(readFileSync(join(wt, ".pong/state.json"), "utf8"));
+    const saved = JSON.parse(readFileSync(join(wt, ".pong/state.json"), "utf8"));
+    if (!saved.stage && !v.abort) throw new Error(`Run "${existing}" was started before Pong's review loop and can't be resumed. End it with: pong --abort ${existing}`);
+    const st: State = { objections: [], checked: {}, tests: { state: "none", cmd: "", output: "" }, ...saved }; // the defaults let --abort end an old Run
     const peers = resumePeers(st.peers, opts, explicit);
     st.peers = peers;
     console.log(c.dim(`Peers: ${describePeers(peers)}`));
     const run = new Run(root, wt, runsRoot, st, { ...opts, ...peers });
     run.rollback("HEAD"); // drop anything a Turn left half-done when the Run stopped
-    if (v.abort) return run.finish(true);
+    if (v.abort) return run.finish("Aborted");
     return run.loop();
   }
 
   if (git(root, "ls-files", ".pong")) throw new Error("This repo already tracks a .pong/ directory; Pong can't run here");
   for (const f of v.copy!) if (!existsSync(join(root, f)) || resolve(root, f).indexOf(root + "/") !== 0) throw new Error(`--copy ${f}: no such file inside the project`);
+  // Every rollback in the Run puts tracked files back, so a changed one can't be kept without committing it.
+  for (const f of v.copy!) if (git(root, "diff", "--name-only", "HEAD", "--", f)) throw new Error(`--copy ${f}: git tracks it and it has uncommitted changes. Leave out --copy, and answer y when Pong asks about uncommitted changes`);
 
-  const dirty = lines(git(root, "status", "--porcelain"));
+  const dirty = lines(git(root, "status", "--porcelain", "-uall"));
+  let bring = false;
   if (dirty.length) {
-    console.log(c.yellow("These uncommitted changes will NOT be part of the Run (it starts from your last commit):"));
+    console.log(c.yellow("You have uncommitted changes:"));
     console.log(dirty.map((l) => `  ${l}`).join("\n"));
-    if (!(await ask("Go ahead without them? [y/N] ")).toLowerCase().startsWith("y")) return;
+    const a = (await ask("Bring these into the Run? Both vendors' models will see them. [y = yes, n = start from the last commit, blank = stop] ")).toLowerCase();
+    if (!["y", "yes", "n", "no"].includes(a)) return console.log("Stopped.");
+    bring = a.startsWith("y");
   }
   console.log(c.yellow(c.bold("⚠ Peers run with every permission auto-approved: they can run any shell command on this machine, unattended.")));
 
   const slug = slugify(brief);
   const wt = join(runsRoot, slug);
   mkdirSync(runsRoot, { recursive: true });
-  git(root, "worktree", "add", "-q", "-b", `pong/${slug}`, wt, "HEAD");
+  git(root, "worktree", "add", "-q", "-b", `pong/${slug}`, wt, bring ? commitUncommitted(root, v.copy!) : "HEAD");
   for (const f of v.copy!) {
     mkdirSync(dirname(join(wt, f)), { recursive: true });
     cpSync(join(root, f), join(wt, f), { recursive: true });
@@ -630,8 +690,9 @@ async function main() {
   writeFileSync(join(wt, ".pong/transcript.md"), `# Transcript\n\nBrief: ${brief}\n`);
   const head = git(root, "rev-parse", "HEAD");
   const st: State = {
-    brief, slug, copies: v.copy!, phase: 0, turnInPhase: 0, turnCount: 0, nextPeer: "claude", prev: null, notes: {},
-    lastTurn: null, phaseStart: head, checkOutput: "", turnsPerPhase: {}, rulings: 0, pending: null, lastCheck: "",
+    brief, slug, copies: v.copy!, stage: "opening", turnInStage: 0, turnCount: 0, nextPeer: "claude",
+    base: forkPoint(root), runStart: head, objections: [], tests: { state: "none", cmd: "", output: "" }, checked: {}, notes: {},
+    lastTurn: null, rulings: 0, pending: null,
     peers: {
       claudeModel: opts.claudeModel, claudeImplementModel: opts.claudeImplementModel, claudeEffort: opts.claudeEffort,
       claudeConfigDir: opts.claudeConfigDir, geminiModel: opts.geminiModel,
@@ -640,7 +701,7 @@ async function main() {
   console.log(c.dim(`Peers: ${describePeers(st.peers!)}`));
   const run = new Run(root, wt, runsRoot, st, opts);
   run.commit(`pong: start run\n\n${brief}`);
-  st.phaseStart = git(wt, "rev-parse", "HEAD"); // so "Changes in this Phase" leaves out Pong's own setup files
+  st.runStart = git(wt, "rev-parse", "HEAD"); // so "Changes in this Run" leaves out Pong's own setup files
   console.log(`Run ${c.bold(slug)} on branch pong/${slug}\nWorktree: ${wt}\nLive log: ${join(wt, ".pong/transcript.md")}`);
   await run.loop();
 }

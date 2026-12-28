@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { applyReply, openT1, parseReply, parseWork, report, runOut, verdict, waitingOn, type Objection, type Peer, type Reply, type Severity } from "./objections";
+import { buildPrompt, type PromptInput } from "./prompts";
 import { absPath, claudeConfigDir, isConsensus, isDeliverable, parseVerdict, peerCommand, planCommands, resumePeers, slugify } from "./pong";
 
 test("parseVerdict reads the last line, note above it", () => {
@@ -219,4 +220,49 @@ test("report: nothing found, out of Turns, failed tests, unseen change", () => {
   expect(r).toContain("ran out of Turns");
   expect(r).toContain("boom");
   expect(r).toContain("The other Peer did not see the last change.");
+});
+
+const objection = (id: string, by: Objection["by"], over: Partial<Objection> = {}): Objection =>
+  ({ id, by, severity: "blocking", where: "a.ts:1", text: `fault ${id}`, thread: [], ...over });
+const g1 = objection("G1", "gemini");
+const c1Answered = objection("C1", "claude", { thread: [{ by: "gemini", kind: "FIXED", text: "done" }] });
+const g2Settled = objection("G2", "gemini", { result: "fixed" });
+const t1 = objection("T1", "pong");
+const input: PromptInput = {
+  stage: "review", peer: "gemini", turn: 1, maxTurns: 8, brief: "Review a.md", rulings: "", work: "Exists: yes\nCheck: none", instructions: "",
+  range: null, tests: { state: "none", cmd: "", output: "" }, objections: [], lastChange: null, note: "",
+};
+
+test("the First review prompt is neutral and pastes no diff", () => {
+  const p = buildPrompt({ ...input, range: { base: "aaa111", head: "bbb222" }, objections: [g1] });
+  expect(p).not.toMatch(/claude|gemini/i); // doesn't say who made the work
+  expect(p).toContain("git diff aaa111 bbb222 -- . ':(exclude).pong'");
+  expect(p).not.toContain(g1.text);
+  expect(p).toContain("CHECKED");
+});
+
+test("the Exchange prompt sorts objections by who has to act", () => {
+  const p = buildPrompt({ ...input, stage: "exchange", peer: "claude", objections: [g1, c1Answered, t1, g2Settled], lastChange: { base: "ccc", head: "ddd" } });
+  const part = (title: string) => p.split(`## ${title}`)[1]!.split("\n## ")[0];
+  expect(part("Answer these")).toContain("G1");
+  expect(part("Answer these")).toContain("T1");
+  expect(part("Answer these")).not.toContain("C1");
+  expect(part("Accept or hold these")).toContain("C1");
+  expect(part("Settled")).toContain("G2");
+  expect(p).toContain("git diff ccc ddd");
+  const other = buildPrompt({ ...input, stage: "exchange", peer: "gemini", objections: [g1, c1Answered] });
+  expect(other.split("## Waiting for the other Peer")[1]).toContain("C1");
+});
+
+test("prompts: CONTINUE only in Making, failing tests shown to reviewers, empty sections left out", () => {
+  const failed = { state: "failed" as const, cmd: "bun test", output: "boom" };
+  for (const stage of ["opening", "making", "review", "exchange"] as const) {
+    const p = buildPrompt({ ...input, stage, tests: failed });
+    expect(p.includes("TURN: CONTINUE")).toBe(stage === "making");
+    expect(p).toContain("Write nothing after the TURN line");
+    expect(p).toContain("Review a.md");
+    expect(p).not.toContain("# Rulings");
+    if (stage === "review" || stage === "exchange") expect(p).toContain("boom");
+  }
+  expect(buildPrompt({ ...input, stage: "making", note: "half done" })).toContain("half done");
 });

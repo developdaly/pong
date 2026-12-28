@@ -55,18 +55,18 @@ test('the flag buttons add Pong flags to the command', async ($, on) => {
   on('ui.toast', () => ({ value: undefined }) as never)
   const ui = await $.ui.mount({ ...BAND, surface: 'desktop' } as never)
   await ui.press({ key: 'draft' })
-  await ui.press({ key: 'gate' })
+  expect((await ui.find({ type: 'Button', key: 'gate' })) == null).toBe(true)
   await ui.press({ key: 'claude-effort' }) // medium → high
   await ui.press({ key: 'gemini-effort' }) // high → xhigh
   await ui.press({ key: 'gemini-effort' }) // xhigh → low
   expect((await ui.find({ type: 'Button', label: 'Gemini effort: low' })) != null).toBe(true)
   await ui.input({ key: 'brief', text: 'Do X.' })
-  expect(calls[0]!.args!.command).toBe('pong "$(cat /tmp/pong-brief-7.txt)" --gate --claude-effort high --gemini-model gemini-4-neon-low')
+  expect(calls[0]!.args!.command).toBe('pong "$(cat /tmp/pong-brief-7.txt)" --claude-effort high --gemini-model gemini-4-neon-low')
   await ui.unmount()
 })
 
 test('flags at Pong\'s defaults add nothing', () => {
-  expect(flagArgs({ gate: false, claudeEffort: 'medium', geminiEffort: 'high' })).toBe('')
+  expect(flagArgs({ claudeEffort: 'medium', geminiEffort: 'high' })).toBe('')
 })
 
 test('nothing to fork leaves a note and no Run', async ($, on) => {
@@ -98,10 +98,11 @@ test('the Brief field grows with its text, 4 to 12 rows', () => {
 })
 
 test('turnLines makes one short line per Turn', () => {
-  const added = `\n### spec · Turn 1 · claude → CONTINUE\n\nEdited: .pong/spec.md\n\nI wrote the **first draft**.\nMore.\n\n### spec · Turn 2 · gemini → ESCALATE: which folder?\n\nEdited: nothing\n\nNote.\n`
+  const added = `\n### making · Turn 1 · claude → CONTINUE\n\nEdited: src/a.ts\n\nI wrote the **first draft**.\nMore.\n\n### first review · Turn 1 · claude → DONE\n\nEdited: nothing\n\nRaised C1.\n\nCHECKED\n\n### exchange · Turn 2 · gemini → ESCALATE: which folder?\n\nEdited: nothing\n\nNote.\n`
   expect(turnLines(added)).toEqual([
-    'Pong · spec · Turn 1 · claude → CONTINUE · edited .pong/spec.md · I wrote the first draft.',
-    'Pong · spec · Turn 2 · gemini → ESCALATE: which folder?',
+    'Pong · making · Turn 1 · claude → CONTINUE · edited src/a.ts · I wrote the first draft.',
+    'Pong · first review · Turn 1 · claude → DONE · Raised C1.',
+    'Pong · exchange · Turn 2 · gemini → ESCALATE: which folder?',
   ])
 })
 
@@ -135,10 +136,10 @@ test('the watcher reports new Turns of this project, then the end of the Run', a
   await $.session.start({ cwd: '/p/pong', surface: 'desktop', isInteractive: true })
   await clock.advance(5000)
   expect(logged).toEqual([])
-  text += '\n### plan · Turn 1 · claude → APPROVE\n\nEdited: nothing\n\nLooks right.\n'
+  text += '\n### opening · Turn 1 · claude → DONE\n\nEdited: nothing\n\nLooks right.\n'
   await clock.advance(5000)
   await clock.advance(5000)
-  expect(logged).toEqual(['Pong · plan · Turn 1 · claude → APPROVE · Looks right.'])
+  expect(logged).toEqual(['Pong · opening · Turn 1 · claude → DONE · Looks right.'])
   exists = false
   await clock.advance(5000)
   expect(logged[1]).toBe('Pong Run ended. Record: /h/pong-runs/pong-abc/run1.record')

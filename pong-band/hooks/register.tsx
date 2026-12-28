@@ -6,7 +6,7 @@ import type { Flags, Stage } from '../types'
 const stage = atom({ plugin: 'pong-band', key: 'stage' } as const, 'idle' as Stage)
 const draft = atom({ plugin: 'pong-band', key: 'draft' } as const, '')
 const note = atom({ plugin: 'pong-band', key: 'note' } as const, '')
-const flags = atom({ plugin: 'pong-band', key: 'flags' } as const, { gate: false, claudeEffort: 'medium', geminiEffort: 'high' } as Flags)
+const flags = atom({ plugin: 'pong-band', key: 'flags' } as const, { claudeEffort: 'medium', geminiEffort: 'high' } as Flags)
 
 const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']
 // Gemini's effort is part of the model name (`agy models`); Pong's default is gemini-4-neon-high.
@@ -16,7 +16,6 @@ const cycle = (list: string[], v: string) => list[(list.indexOf(v) + 1) % list.l
 /** The flags to append to `pong`; an effort left at Pong's default is left out so Pong's own default applies. */
 export const flagArgs = (f: Flags) =>
   [
-    f.gate ? '--gate' : '',
     f.claudeEffort !== 'medium' ? `--claude-effort ${f.claudeEffort}` : '',
     f.geminiEffort !== 'high' ? `--gemini-model gemini-4-neon-${f.geminiEffort}` : '',
   ]
@@ -24,7 +23,7 @@ export const flagArgs = (f: Flags) =>
     .map(a => ` ${a}`)
     .join('')
 
-/** One short line per Turn Pong appended to its transcript (`### <phase> · Turn n · <peer> → <VERDICT>[: reason]`). */
+/** One short line per Turn Pong appended to its transcript (`### <stage> · Turn n · <peer> → <how it ended>[: reason]`). */
 export const turnLines = (added: string) =>
   added
     .split('\n### ')
@@ -90,8 +89,9 @@ const startWatching = async ($: EngineInterface) => {
 }
 
 const ASK = `You have no tools; answer straight away without thinking it over.
-Write a Brief for Pong, a tool where two AI Peers take this project from Spec to tested code.
-The Brief is the request itself, as the user would put it: what to build or change in this project, drawn from this session so far.
+Write a Brief for Pong, a tool where two AI Peers review, challenge and improve a piece of work until they reach a verdict.
+The Brief is the request itself, as the user would put it, drawn from this session so far. Say what the work is, what already exists and where (file paths, branch, uncommitted changes), and what to judge it against.
+If it still has to be built, say so and name the spec or plan to build from.
 Plain text, a few sentences, no heading, no preamble, nothing but the Brief.`
 
 export const register: Register = on => {
@@ -176,7 +176,6 @@ export const register: Register = on => {
           />
           <Box>
             <Button key="cancel" label="Cancel" onPress={() => update($, stage, () => 'idle')} />
-            <Button key="gate" label={`Gate: ${f.gate ? 'on' : 'off'}`} onPress={() => set(f => ({ ...f, gate: !f.gate }))} />
             <Button
               key="claude-effort"
               label={`Claude effort: ${f.claudeEffort}`}

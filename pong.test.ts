@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { parseReply, parseWork } from "./objections";
+import { applyReply, openT1, parseReply, parseWork, report, runOut, verdict, waitingOn, type Objection, type Peer, type Reply, type Severity } from "./objections";
 import { absPath, claudeConfigDir, isConsensus, isDeliverable, parseVerdict, peerCommand, planCommands, resumePeers, slugify } from "./pong";
 
 test("parseVerdict reads the last line, note above it", () => {
@@ -129,4 +129,94 @@ test("parseWork needs Exists and a Check line, or Check: none", () => {
   expect(parseWork("Exists: no\nCheck: none")).toEqual({ exists: false, check: undefined, setup: undefined });
   expect(parseWork("Exists: yes\nCheck: bun test")).toBeNull(); // no backticks: refuse, don't skip the tests
   expect(parseWork("Check: `bun test`")).toBeNull();
+});
+
+function play(...turns: [Peer, string][]): Objection[] {
+  const objs: Objection[] = [];
+  for (const [peer, text] of turns) applyReply(objs, peer, parseReply(`${text}\nTURN: DONE`, "exchange") as Reply);
+  return objs;
+}
+const RAISE = "OBJECTION blocking | a.ts:1 | Leaks rows";
+const settle = (answer: string, ...then: string[]) =>
+  play(["gemini", RAISE], ...then.flatMap((t): [Peer, string][] => [["claude", answer], ["gemini", t]]))[0].result;
+
+test("every row of the objection table", () => {
+  expect(settle("ANSWER G1 FIXED: a", "ANSWER G1 ACCEPT")).toBe("fixed");
+  expect(settle("ANSWER G1 DISPUTED: a", "ANSWER G1 ACCEPT")).toBe("withdrawn");
+  expect(settle("ANSWER G1 STANDS: a", "ANSWER G1 ACCEPT")).toBe("unfixed");
+  expect(settle("ANSWER G1 FIXED: a", "ANSWER G1 HOLD: b")).toBeUndefined();
+  expect(settle("ANSWER G1 FIXED: a", "ANSWER G1 HOLD: b", "ANSWER G1 HOLD: c")).toBe("disagreement");
+  expect(settle("ANSWER G1 DISPUTED: a", "ANSWER G1 HOLD: b", "ANSWER G1 HOLD: c")).toBe("disagreement");
+  expect(settle("ANSWER G1 STANDS: a", "ANSWER G1 HOLD: b", "ANSWER G1 HOLD: c")).toBe("unfixed");
+});
+
+test("answers that don't apply are ignored and reported", () => {
+  const objs = play(["gemini", RAISE]);
+  const say = (p: Peer, t: string) => applyReply(objs, p, parseReply(`${t}\nTURN: DONE`, "exchange") as Reply).ignored;
+  expect(say("gemini", "ANSWER G1 FIXED: mine")).toHaveLength(1);  // the raiser never makes the fix
+  expect(say("gemini", "ANSWER G1 ACCEPT")).toHaveLength(1);       // nothing to accept yet
+  expect(say("claude", "ANSWER G9 FIXED: x")).toHaveLength(1);
+  expect(waitingOn(objs[0])).toBe("claude");
+});
+
+test("T1: only the Check settles it", () => {
+  const objs: Objection[] = [];
+  openT1(objs, "bun test", "Check");
+  for (const t of ["ANSWER T1 STANDS: x", "ANSWER T1 DISPUTED: x", "ANSWER T1 FIXED: x"])
+    applyReply(objs, "claude", parseReply(`${t}\nTURN: DONE`, "exchange") as Reply);
+  expect(objs[0]).toMatchObject({ id: "T1", by: "pong", severity: "blocking", where: "`bun test`", text: "The Check fails." });
+  expect(objs[0].thread.map((x) => x.kind)).toEqual(["FIXED"]);
+  expect(objs[0].result).toBeUndefined();
+  objs[0].result = "fixed";
+  openT1(objs, "bun test", "Check");
+  expect(objs).toHaveLength(1);
+  expect(waitingOn(objs[0])).toBe("either");
+  runOut(objs);
+  expect(objs[0]).toMatchObject({ result: "unfixed", outOfTurns: true });
+});
+
+test("verdict: Not ready, then Split, then Ready", () => {
+  const o = (severity: Severity, result: Objection["result"]) => ({ id: "G1", by: "gemini", severity, where: "a", text: "b", thread: [], result }) as Objection;
+  expect(verdict([])).toBe("Ready");
+  expect(verdict([o("minor", "disagreement"), o("minor", "unfixed"), o("blocking", "fixed")])).toBe("Ready");
+  expect(verdict([o("blocking", "disagreement")])).toBe("Split");
+  expect(verdict([o("blocking", "disagreement"), o("blocking", "unfixed")])).toBe("Not ready");
+});
+
+test("objections are numbered per Peer, across Turns", () => {
+  expect(play(["claude", RAISE], ["gemini", RAISE], ["claude", RAISE]).map((o) => o.id)).toEqual(["C1", "G1", "C2"]);
+});
+
+const reportOn = (objections: Objection[], over: Partial<Parameters<typeof report>[0]> = {}) =>
+  report({ title: verdict(objections), brief: "b", objections, tests: { state: "passed", cmd: "bun test", output: "" }, checked: {}, rulings: 0, branch: "pong/x", record: "/r", ...over });
+
+test("report: verdict, one summary line, then the objections by result", () => {
+  const objs = play(
+    ["gemini", [RAISE, RAISE, RAISE, RAISE, "OBJECTION blocking | s.ts:88 | Cached per query"].join("\n")],
+    ["claude", "ANSWER G1 FIXED: a\nANSWER G2 FIXED: a\nANSWER G3 FIXED: a\nANSWER G4 DISPUTED: a\nANSWER G5 DISPUTED: the query has the user id"],
+    ["gemini", "ANSWER G1 ACCEPT\nANSWER G2 ACCEPT\nANSWER G3 ACCEPT\nANSWER G4 ACCEPT\nANSWER G5 HOLD: not on that path"],
+    ["claude", "ANSWER G5 DISPUTED: it does"],
+    ["gemini", "ANSWER G5 HOLD: no"],
+  );
+  const r = reportOn(objs, { checked: { gemini: "read s.ts" } });
+  expect(r.split("\n").slice(0, 2)).toEqual(["# Split", "1 blocking disagreement. Tests passed. 3 fixed, 1 withdrawn."]);
+  expect(r).toContain("Gemini: Cached per query");
+  expect(r).toContain("Claude: the query has the user id");
+  expect(r).toContain("Fixed by Claude");
+  expect(r).toContain("read s.ts");
+  expect(r.indexOf("## Disagreements")).toBeLessThan(r.indexOf("## Fixed"));
+});
+
+test("report: nothing found, out of Turns, failed tests, unseen change", () => {
+  const none = reportOn([], { tests: { state: "none", cmd: "", output: "" } });
+  expect(none.split("\n").slice(0, 2)).toEqual(["# Ready", "No objections. No tests to run."]);
+  expect(none).not.toContain("## Fixed");
+  const objs = play(["gemini", RAISE.replace("blocking", "minor")]);
+  openT1(objs, "bun test", "Check");
+  runOut(objs);
+  const r = reportOn(objs, { tests: { state: "failed", cmd: "bun test", output: "boom" }, unseen: true });
+  expect(r.split("\n").slice(0, 2)).toEqual(["# Not ready", "1 blocking not fixed. Tests failed. 1 minor left."]);
+  expect(r).toContain("ran out of Turns");
+  expect(r).toContain("boom");
+  expect(r).toContain("The other Peer did not see the last change.");
 });

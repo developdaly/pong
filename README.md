@@ -45,7 +45,7 @@ The result is on the branch `pong/<slug>`. Pong never merges or pushes it.
 |------|---------|--------------|
 | `--max-turns <n>` | `8` | Turns allowed in Making, and separately in the exchange. At least 2. If Making runs out, Pong asks you. If the exchange does, open objections are recorded as unsettled. |
 | `--turn-timeout <min>` | `20` | Minutes before a Turn (or Setup/Check command) is killed. |
-| `--copy <file>` | none | Copy a gitignored file (e.g. `.env`) into the Run's worktree. Repeatable. Never committed. |
+| `--copy <file>` | none | Copy a gitignored file (e.g. `.env`) into the Run's worktree. Repeatable. Never committed. Refused for a file git tracks that has uncommitted changes. |
 | `--claude-model <id>` | `claude-sonnet-5-5` | Claude model for everything but Making. |
 | `--claude-implement-model <id>` | `claude-opus-5-5` | Claude model for Making. |
 | `--claude-effort <level>` | `medium` | `low`, `medium`, `high`, `xhigh` or `max`. `""` uses the login's own effort setting. |

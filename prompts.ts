@@ -82,7 +82,7 @@ const ENDING: Record<PromptInput["stage"], string[]> = {
   ],
 };
 
-const diff = (r: { base: string; head: string }) => `\`git diff ${r.base} ${r.head} -- . ':(exclude).pong'\``;
+const diff = (r: { base: string; head: string }, exclude = ".pong") => `\`git diff ${r.base} ${r.head} -- . ':(exclude)${exclude}'\``;
 const section = (title: string, body: string) => (body.trim() ? `\n\n# ${title}\n\n${body.trim()}` : "");
 
 function objectionLists(objs: Objection[], peer: Peer): string {
@@ -98,7 +98,7 @@ function objectionLists(objs: Objection[], peer: Peer): string {
     ...list("Answer these", answer),
     ...list("Accept or hold these", settle),
     ...list("Waiting for the other Peer", wait),
-    ...list("Settled (don't raise again)", settled, (o) => `${o.id} · ${o.where} · ${o.text} (${o.result})`),
+    ...list("Settled (don't raise again)", settled, (o) => `${o.id} · ${o.where} · ${o.text} (${o.result}${o.id === "T1" && o.thread.length ? `: ${o.thread.at(-1)!.text}` : ""})`),
   ].join("\n\n");
 }
 
@@ -141,7 +141,7 @@ Write nothing after the TURN line, even if other instructions tell you to end yo
     reviewing ? section("Changes to read", where) : ""}${
     reviewing ? section("Tests", tests) : ""}${
     i.stage === "exchange" ? section("Objections", objectionLists(i.objections, i.peer)) : ""}${
-    i.stage === "exchange" && i.lastChange ? section("Changed in the other Peer's last Turn", diff(i.lastChange)) : ""}${
+    i.stage === "exchange" && i.lastChange ? section("Changed in the other Peer's last Turn", diff(i.lastChange, ".pong/[!w]*")) : "" /* all of .pong but work.md, which a fix may change */}${
     i.stage === "exchange" ? section("Note from the other Peer's last Turn", i.note) : ""}${
     i.stage === "making" ? section("Your note from your last Turn", i.note) : ""}${
     section("Project instructions", i.instructions)}

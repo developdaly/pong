@@ -143,6 +143,8 @@ interface State {
   runStart: string; // the worktree's HEAD once the Run was set up
   objections: Objection[];
   tests: Tests;
+  testsDue?: boolean; // set until a run of the tests has finished, so a killed Run does it again
+  firstCheck?: string; // the Check as first run; the report says so if a Peer changed it
   checked: Partial<Record<Peer, string>>; // each first review's own account of what it checked
   notes: Partial<Record<Peer, string>>;
   lastTurn: { base: string; edited: boolean } | null; // in the exchange
@@ -365,7 +367,8 @@ class Run {
   async loop() {
     if (this.st.pending) await this.escalate(this.st.pending);
     for (;;) {
-      if (this.st.stage === "opening" || this.st.stage === "making") await this.prepare();
+      if (this.st.testsDue) await this.runTests();
+      else if (this.st.stage === "opening" || this.st.stage === "making") await this.prepare();
       else if (this.st.stage === "tests") {
         this.enter("review");
         await this.runTests();
@@ -401,11 +404,14 @@ class Run {
   async runTests() {
     const { check, setup } = parseWork(this.read(WORK))!;
     const t1 = this.st.objections.find((o) => o.id === "T1");
+    this.st.firstCheck ??= check ? `\`${check}\`` : "none";
     if (!check) {
+      this.st.testsDue = false;
       this.st.tests = { state: "none", cmd: "", output: "" };
       if (t1 && !t1.result) t1.result = "fixed"; // the fix was to say there is nothing to run; the other Peer sees that edit
       return this.commit("pong: no tests to run");
     }
+    this.st.testsDue = true;
     this.commit("pong: run tests");
     const head = git(this.wt, "rev-parse", "HEAD");
     console.log(c.bold("\nTests"));
@@ -413,6 +419,7 @@ class Run {
     const r = s.ok ? runCommand(check, this.wt, this.opts.timeoutMs) : s;
     const cmd = s.ok ? check : setup!;
     this.rollback("HEAD");
+    this.st.testsDue = false;
     this.st.tests = { state: r.ok ? "passed" : "failed", cmd, output: r.output, at: r.ok ? head : this.st.tests.at };
     if (!r.ok) openT1(this.st.objections, cmd, s.ok ? "Check" : "Setup");
     else if (t1) t1.result = "fixed";
@@ -490,8 +497,9 @@ class Run {
     }
     this.st.nextPeer = other(peer);
     this.st.lastTurn = { base: t.base, edited: edits.length > 0 };
+    this.st.testsDue = applied.some((a) => a.id === "T1");
     this.commitTurn(peer, t, edits, did);
-    if (applied.some((a) => a.id === "T1")) await this.runTests(); // straight away; a pass closes T1
+    if (this.st.testsDue) await this.runTests(); // straight away; a pass closes T1
     const moved = this.checkoutChange(snap, `${peer}'s Turn`);
     if (moved) await this.escalate(moved);
     if (t.reply.end === "ESCALATE") await this.escalate(`${peer}: ${t.reply.reason}`);
@@ -501,7 +509,10 @@ class Run {
     const branch = `pong/${this.st.slug}`;
     const record = `${this.wt}.record`;
     const { brief, objections, tests, checked, rulings } = this.st;
-    const summary = report({ title, brief, objections, tests, checked, rulings, branch, record, unseen });
+    const check = parseWork(this.read(WORK))?.check;
+    const now = check ? `\`${check}\`` : "none", first = this.st.firstCheck;
+    const checkChange = first && first !== now ? `${first} → ${now}` : undefined;
+    const summary = report({ title, brief, objections, tests, checked, rulings, branch, record, unseen, checkChange });
     writeFileSync(this.p(".pong/summary.md"), summary);
     this.commit(`pong: ${title.toLowerCase()}`);
     cpSync(this.p(".pong"), record, { recursive: true });
@@ -547,7 +558,7 @@ async function ensureRepo(cwd: string, mayCreate: boolean): Promise<string> {
 }
 
 // A commit of HEAD plus the user's uncommitted changes, made through a copy of the index, so their checkout and
-// staged files are never touched. --copy files keep their committed version, or stay out: they are never committed.
+// staged files are never touched. --copy files stay out: they are never committed.
 export function commitUncommitted(root: string, copies: string[]): string {
   const dir = mkdtempSync(join(tmpdir(), "pong-index-"));
   try {
@@ -651,6 +662,8 @@ async function main() {
 
   if (git(root, "ls-files", ".pong")) throw new Error("This repo already tracks a .pong/ directory; Pong can't run here");
   for (const f of v.copy!) if (!existsSync(join(root, f)) || resolve(root, f).indexOf(root + "/") !== 0) throw new Error(`--copy ${f}: no such file inside the project`);
+  // Every rollback in the Run puts tracked files back, so a changed one can't be kept without committing it.
+  for (const f of v.copy!) if (git(root, "diff", "--name-only", "HEAD", "--", f)) throw new Error(`--copy ${f}: git tracks it and it has uncommitted changes. Leave out --copy, and answer y when Pong asks about uncommitted changes`);
 
   const dirty = lines(git(root, "status", "--porcelain", "-uall"));
   let bring = false;

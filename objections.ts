@@ -17,7 +17,7 @@ export interface Reply {
 
 // A line without its list marks, and without bold or code marks that wrap all of it.
 function bare(line: string): string {
-  const s = line.trim().replace(/^(?:[-*>]\s+)+/, "");
+  const s = line.trim().replace(/^(?:(?:[-*>+•]|#+|\d+[.)]|\[[ x]\])\s+)+/i, "");
   return s.match(/^([*`_]+)(.*)\1$/)?.[2].trim() ?? s;
 }
 
@@ -35,15 +35,16 @@ export function parseReply(out: string, stage: Stage): Reply | string {
   const r: Reply = { end: end as Reply["end"], reason, body: above.join("\n").trim(), note: "", objections: [], answers: [] };
   const note: string[] = [];
   for (const line of above) {
-    const s = bare(line);
-    if (/^OBJECTION\b/.test(s)) {
-      const m = s.match(/^OBJECTION\s+(blocking|minor)\s*\|\s*([^|]*[^|\s])\s*\|\s*(\S.*)$/);
+    const s = bare(line).replace(/^[^A-Za-z]+/, "");
+    // In capitals the keyword alone counts; otherwise only with what has to follow it, so prose isn't caught.
+    if (/^OBJECTION\b/.test(s) || /^objection\W+(blocking|minor)\b/i.test(s)) {
+      const m = s.match(/^OBJECTION[\s*_`]+(blocking|minor)[\s*_`]*\|\s*([^|]*[^|\s])\s*\|\s*(\S.*)$/i);
       if (!m) return `gave an objection Pong can't read: ${s}`;
-      r.objections.push({ severity: m[1] as Severity, where: m[2], text: m[3] });
-    } else if (/^ANSWER\b/.test(s)) {
-      const m = s.match(/^ANSWER\s+([A-Za-z]\d+)\s+(FIXED|DISPUTED|STANDS|ACCEPT|HOLD)\b\s*:?\s*(.*)$/);
-      if (!m || (m[2] !== "ACCEPT" && !m[3])) return `gave an answer Pong can't read: ${s}`;
-      r.answers.push({ id: m[1].toUpperCase(), kind: m[2] as AnswerKind, text: m[3] });
+      r.objections.push({ severity: m[1].toLowerCase() as Severity, where: m[2], text: m[3] });
+    } else if (/^ANSWER\b/.test(s) || /^answer\W+[a-z]\d+\b/i.test(s)) {
+      const m = s.match(/^ANSWER[\s*_`]+([A-Z]\d+)[\s*_`]+(FIXED|DISPUTED|STANDS|ACCEPT|HOLD)\b[*_`]*\s*:?\**\s*(.*)$/i);
+      if (!m || (m[2].toUpperCase() !== "ACCEPT" && !m[3])) return `gave an answer Pong can't read: ${s}`;
+      r.answers.push({ id: m[1].toUpperCase(), kind: m[2].toUpperCase() as AnswerKind, text: m[3] });
     } else note.push(line);
   }
   r.note = note.join("\n").trim();
@@ -145,7 +146,7 @@ export function renderObjection(o: Objection): string {
 
 export function report(i: {
   title: string; brief: string; objections: Objection[]; tests: Tests; checked: Partial<Record<Peer, string>>;
-  rulings: number; branch: string; record: string; unseen?: boolean;
+  rulings: number; branch: string; record: string; unseen?: boolean; checkChange?: string;
 }): string {
   const ended = (result: Objection["result"], severity?: Severity) => i.objections.filter((o) => o.result === result && (!severity || o.severity === severity));
   const count = (n: number, what: string) => (n ? [`${n} ${what}`] : []);
@@ -176,7 +177,7 @@ export function report(i: {
 
   return `# ${i.title}
 ${summary}
-${i.unseen ? "The other Peer did not see the last change.\n" : ""}${
+${i.checkChange ? `The test command changed during this Run: ${i.checkChange}.\n` : ""}${i.unseen ? "The other Peer did not see the last change.\n" : ""}${
     section("Disagreements", full(ended("disagreement")))}${
     section("Agreed, not fixed", full(ended("unfixed")))}${
     section("Fixed", ended("fixed").map((o) => line(o) + fixedBy(o)).join("\n"))}${

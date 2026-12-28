@@ -103,6 +103,18 @@ test("parseReply says why a reply is invalid instead of dropping lines", () => {
     expect(parseReply(`${bad}\nTURN: DONE`, "exchange")).toContain(bad);
 });
 
+test("parseReply reads or refuses objections and answers however they are decorated", () => {
+  const raise = "OBJECTION blocking | a.ts:1 | `x` leaks";
+  for (const line of [raise, `1. ${raise}`, `2) ${raise}`, `+ ${raise}`, `• ${raise}`, `### ${raise}`, `- [ ] ${raise}`, `- [x] ${raise}`, `1. **${raise}**`,
+    "**OBJECTION** blocking | a.ts:1 | `x` leaks", "**OBJECTION blocking** | a.ts:1 | `x` leaks", "Objection Blocking | a.ts:1 | `x` leaks"])
+    expect([line, parseReply(`${line}\nTURN: DONE`, "review")]).toMatchObject([line, { objections: [{ severity: "blocking", where: "a.ts:1", text: "`x` leaks" }], note: "" }]);
+  for (const line of ["1. ANSWER G1 FIXED: `x` gone", "**ANSWER G1 FIXED:** `x` gone", "**ANSWER G1** FIXED: `x` gone", "Answer g1 Fixed: `x` gone", "ANSWER G1 FIXED `x` gone"])
+    expect([line, parseReply(`${line}\nTURN: DONE`, "exchange")]).toMatchObject([line, { answers: [{ id: "G1", kind: "FIXED", text: "`x` gone" }], note: "" }]);
+  for (const bad of ["1. OBJECTION high | a.ts:1 | x", "Objection (blocking): a.ts:1 leaks", "2. ANSWER G1: FIXED"])
+    expect(parseReply(`${bad}\nTURN: DONE`, "exchange")).toBeString();
+  expect(parseReply("Objection handling is fine.\nAnswering later.\nTURN: DONE", "review")).toMatchObject({ objections: [], answers: [] }); // prose
+});
+
 test("parseWork needs Exists and a Check line, or Check: none", () => {
   expect(parseWork("The plan.\n\nExists: yes\n- **Check:** `bun test`\nSetup: `bun install`")).toEqual({ exists: true, check: "bun test", setup: "bun install" });
   expect(parseWork("- `Exists: yes`\n- `Check: none`")).toMatchObject({ exists: true }); // copied with the prompt's backticks
@@ -514,11 +526,42 @@ test("uncommitted changes: anything but y or n stops", () => {
 }, RUN);
 
 test("uncommitted changes: a --copy file is readable but never committed", () => {
-  const r = pongRun({ claude: [`cat local.env a.md > "$OUT/saw"; ${open()}`, clean], gemini: [clean] }, {
-    before: "echo KEY > local.env; echo SECRET > a.md", stdin: "y\n", args: ["--copy", "local.env", "--copy", "a.md"],
+  const r = pongRun({ claude: [`cat local.env a.md > "$OUT/saw"; ${open()}`, clean], gemini: [`cat local.env > "$OUT/saw-later"; ${clean}`] }, {
+    before: "echo KEY > local.env", stdin: "y\n", args: ["--copy", "local.env"],
   });
-  expect(r.file("saw")).toBe("KEY\nSECRET\n");
+  expect(r.file("saw")).toBe("KEY\nstart\n");
+  expect(r.file("saw-later")).toBe("KEY\n");
   expect(r.out).toContain("# Ready");
   expect(sh("git log --all --name-only --format=", r.repo)).not.toContain("local.env");
-  expect(sh("git log --all -p", r.repo)).not.toContain("SECRET");
+}, RUN);
+
+test("uncommitted changes: --copy refuses a changed file that git tracks", () => {
+  const r = pongRun({ claude: [open()], gemini: [] }, { before: "echo SECRET > a.md", stdin: "y\n", args: ["--copy", "a.md"] });
+  expect(r.out).toContain("--copy a.md: git tracks it");
+  expect([r.code, r.branch, r.calls("claude")]).toEqual([1, "", 0]);
+}, RUN);
+
+test("exchange: swapping out a failing Check is shown to the other Peer and the user", () => {
+  const swap = `sed -i.bak 's/^Check:.*/Check: none/' .pong/work.md; rm .pong/work.md.bak; ${ans("T1 FIXED: nothing here to test")}`;
+  // The second reviewer runs the diff command from its prompt.
+  const look = `sh -c "$(grep -A2 "last Turn$" "$OUT/gemini-2.prompt" | grep -o 'git diff [^\`]*')" > "$OUT/diff"; ${clean}`;
+  const r = pongRun({ claude: [open("`false`"), clean, swap], gemini: [clean, look] });
+  expect(r.file("diff")).toContain("+Check: none");
+  expect(r.file("diff")).not.toContain("transcript");
+  expect(r.prompt("gemini", 2)).toContain("nothing here to test");
+  expect(r.out).toContain("The test command changed during this Run: `false` → none.");
+}, RUN);
+
+test("killed during the first test run: the tests run again before the reviews", () => {
+  const r = pongRun({ claude: [open('`[ -f "$OUT/k" ] || { touch "$OUT/k"; kill -9 $PPID; }; test -f ok`'), clean, `touch ok; ${ans("T1 FIXED: x")}`], gemini: [clean, clean] });
+  expect(r.calls("claude")).toBe(1);
+  expect(r.again(["--resume", r.branch.slice(5)]).out).toContain("# Ready\nTests passed. 1 fixed.");
+  expect(r.prompt("claude", 2)).toContain("failed:");
+}, RUN);
+
+test("killed while a fix is being tested: the tests run again before the next Turn", () => {
+  const r = pongRun({ claude: [open('`echo x >> "$OUT/c"; [ $(wc -l < "$OUT/c") -eq 2 ] && kill -9 $PPID; test -f ok`'), clean, `touch ok; ${ans("T1 FIXED: x")}`], gemini: [clean, clean] });
+  expect(r.calls("gemini")).toBe(1);
+  expect(r.again(["--resume", r.branch.slice(5)]).out).toContain("# Ready\nTests passed. 1 fixed.");
+  expect(r.prompt("gemini", 2)).toContain("passed.");
 }, RUN);

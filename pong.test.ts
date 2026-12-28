@@ -398,3 +398,89 @@ test("forkPoint finds the nearest default branch, so a stale one can't widen the
   sh("git checkout -q --detach && git branch -q -D main && git remote remove origin", r);
   expect(forkPoint(r)).toBe(sh("git rev-parse HEAD", r).trim()); // no default branch to be found
 });
+
+const R = say("OBJECTION blocking | a.md:1 | Wrong word", "TURN: DONE");
+const C = say("OBJECTION blocking | a.md:1 | Too short", "TURN: DONE");
+const ans = (...l: string[]) => say(...l.map((x) => `ANSWER ${x}`), "TURN: DONE");
+const NOT_BAD = "`echo x >> \"$OUT/checks\"; ! grep -q bad a.md`";
+
+test("exchange: fixed and accepted is Ready, and the tests run again", () => {
+  const r = pongRun({ claude: [open(NOT_BAD), clean, `echo ok > a.md; ${ans("G1 FIXED: x")}`], gemini: [R, ans("G1 ACCEPT")] });
+  expect(r.out).toContain("# Ready\nTests passed. 1 fixed.");
+  expect(r.show("a.md")).toBe("ok\n");
+  expect(r.file("checks")).toBe("x\nx\n");
+  expect(r.prompt("gemini", 2)).toContain("Changed in the other Peer's last Turn");
+}, RUN);
+
+test("exchange: held twice is Split, with both reasons", () => {
+  const r = pongRun({ claude: [open(), clean, ans("G1 DISPUTED: it is the right word"), ans("G1 DISPUTED: still right")], gemini: [R, ans("G1 HOLD: the brief says otherwise"), ans("G1 HOLD: no")] });
+  expect(r.out).toContain("# Split\n1 blocking disagreement.");
+  expect(r.out).toContain("Claude: it is the right word");
+  expect(r.out).toContain("Gemini: the brief says otherwise");
+}, RUN);
+
+test("exchange: agreed but not fixed is Not ready", () => {
+  const r = pongRun({ claude: [open(), clean, ans("G1 STANDS: needs a designer")], gemini: [R, ans("G1 ACCEPT")] });
+  expect(r.out).toContain("# Not ready\n1 blocking not fixed.");
+}, RUN);
+
+test("exchange: a failing Check becomes T1 and closes on a pass, and the other Peer sees the change", () => {
+  const r = pongRun({ claude: [open("`test -f ok`"), clean, `touch ok; ${ans("T1 FIXED: x")}`], gemini: [clean, clean] });
+  expect(r.prompt("claude", 2)).toContain("`test -f ok` failed");
+  expect(r.out).toContain("# Ready\nTests passed. 1 fixed.");
+  expect(r.calls("gemini")).toBe(2);
+}, RUN);
+
+test("exchange: a fix that breaks the Check reopens it", () => {
+  const r = pongRun({
+    claude: [open(NOT_BAD), clean, `echo bad > a.md; ${ans("G1 FIXED: x")}`, `echo ok > a.md; ${ans("T1 FIXED: x")}`],
+    gemini: [R, ans("G1 ACCEPT"), clean],
+  });
+  expect(r.prompt("claude", 4)).toContain("T1");
+  expect(r.out).toContain("# Ready\nTests passed. 2 fixed.");
+}, RUN);
+
+test("exchange: Turns run out right after a breaking change, and the tests still run", () => {
+  const r = pongRun({ claude: [open(NOT_BAD), C, ans("G1 DISPUTED: x")], gemini: [R, `echo bad > a.md; ${ans("G1 ACCEPT", "C1 FIXED: x")}`] }, { args: ["--max-turns", "2"] });
+  expect(r.out).toContain("# Not ready");
+  expect(r.out).toContain("Tests failed.");
+  expect(r.out).toContain("ran out of Turns");
+}, RUN);
+
+test("exchange: running out of Turns never asks the user", () => {
+  const r = pongRun({ claude: [open(), clean, ans("G1 DISPUTED: x")], gemini: [R, ans("G1 HOLD: y")] }, { args: ["--max-turns", "2"] });
+  expect(r.out).toContain("# Split");
+  expect(r.out).toContain("ran out of Turns");
+  expect(r.out).not.toContain("Escalation");
+}, RUN);
+
+test("exchange: a last change the other Peer never saw is reported", () => {
+  const r = pongRun({ claude: [open("`test -f ok`"), clean, clean], gemini: [clean, `touch ok; ${ans("T1 FIXED: x")}`] }, { args: ["--max-turns", "2"] });
+  expect(r.out).toContain("# Ready");
+  expect(r.out).toContain("The other Peer did not see the last change.");
+}, RUN);
+
+test("exchange: edits without a FIXED answer are thrown away", () => {
+  const r = pongRun({ claude: [open(), clean, `touch stray; ${ans("G1 DISPUTED: x")}`], gemini: [R, ans("G1 ACCEPT")] });
+  expect(r.out).toContain("# Ready");
+  expect(r.onBranch()).toEqual(["a.md"]);
+  expect(readFileSync(join(r.record, "transcript.md"), "utf8")).toContain("Threw away edits to stray");
+}, RUN);
+
+test("exchange: Gemini opens when only Claude raised something", () => {
+  const r = pongRun({ claude: [open(), C, ans("C1 ACCEPT")], gemini: [clean, ans("C1 DISPUTED: x")] });
+  expect(r.out).toContain("# Ready\nNo tests to run. 1 withdrawn.");
+  expect(r.calls("claude")).toBe(3);
+}, RUN);
+
+test("exchange: an Escalation waits for the Ruling, then goes on", () => {
+  const r = pongRun({ claude: [open(), clean, say("TURN: ESCALATE: keep the word?"), ans("G1 DISPUTED: ruled")], gemini: [R, clean, ans("G1 ACCEPT")] }, { stdin: "keep it\n" });
+  expect(r.prompt("gemini", 2)).toContain("keep it");
+  expect(r.out).toContain("1 withdrawn");
+}, RUN);
+
+test("a change to the user's checkout during a Turn escalates", () => {
+  const r = pongRun({ claude: [open(), clean, `echo x > "$OUT/../repo/a.md"; ${ans("G1 DISPUTED: x")}`], gemini: [R] });
+  expect(r.out).toMatch(/Escalation.*Your checkout.*changed/);
+  expect(readFileSync(join(r.repo, "a.md"), "utf8")).toBe("x\n"); // never reverted
+}, RUN);

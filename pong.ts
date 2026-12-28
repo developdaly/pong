@@ -144,7 +144,7 @@ interface State {
   tests: Tests;
   checked: Partial<Record<Peer, string>>; // each first review's own account of what it checked
   notes: Partial<Record<Peer, string>>;
-  lastTurn: { base: string; head: string; edited: boolean } | null; // in the exchange
+  lastTurn: { base: string; edited: boolean } | null; // in the exchange
   rulings: number;
   pending: string | null; // an Escalation waiting for a Ruling
 }
@@ -231,7 +231,7 @@ class Run {
       brief: this.read(".pong/brief.md"), rulings: this.read(".pong/rulings.md").replace(/^# Rulings\s*/, ""), work: this.read(WORK),
       range: succeeds(this.wt, "diff", "--quiet", this.st.base, head, "--", ".", ":(exclude).pong") ? null : { base: this.st.base, head },
       tests: this.st.tests, objections: this.st.objections,
-      lastChange: lastTurn?.edited ? lastTurn : null,
+      lastChange: lastTurn?.edited ? { base: lastTurn.base, head } : null,
       note: (stage === "making" ? notes[peer] : notes[other(peer)])?.slice(-2000) ?? "",
     });
   }
@@ -454,9 +454,46 @@ class Run {
     return { applied, did };
   }
 
+  // The work differs from what the Check last passed on (or it never passed).
+  needsTests(): boolean {
+    const { at } = this.st.tests;
+    if (!parseWork(this.read(WORK))!.check) return false;
+    return !at || !succeeds(this.wt, "diff", "--quiet", at, "HEAD", "--", ".", ...META.map((m) => `:(exclude)${m}`));
+  }
+
+  // One step of the exchange: a Turn, or a run of the tests, or the verdict. It is over when nothing is open and the
+  // last Turn changed nothing, so both Peers have seen the final state.
   async exchange() {
-    runOut(this.st.objections);
-    await this.finish(verdict(this.st.objections));
+    const { objections, lastTurn } = this.st;
+    if (!objections.some((o) => !o.result) && !lastTurn?.edited) {
+      if (this.needsTests()) return this.runTests(); // a failure opens T1, and the exchange goes on
+      return this.finish(verdict(objections));
+    }
+    if (this.st.turnInStage >= this.opts.maxTurns) {
+      const t1Open = objections.some((o) => o.id === "T1" && !o.result);
+      if (!t1Open && this.needsTests()) return this.runTests(); // the verdict needs a result; then back here
+      runOut(objections);
+      return this.finish(verdict(objections), lastTurn?.edited);
+    }
+
+    const peer = this.st.nextPeer;
+    const snap = this.checkoutSnapshot();
+    const t = await this.turn(peer);
+    if (!t) return this.failedTwice(peer);
+    let { applied, did } = this.settle(peer, t.reply);
+    let edits = this.deliverableEdits(t.base);
+    if (edits.length && !applied.some((a) => a.kind === "FIXED")) {
+      did = `${did} Threw away edits to ${edits.join(", ")}: no objection was answered FIXED.`.trim();
+      this.rollback(t.base);
+      edits = [];
+    }
+    this.st.nextPeer = other(peer);
+    this.st.lastTurn = { base: t.base, edited: edits.length > 0 };
+    this.commitTurn(peer, t, edits, did);
+    if (applied.some((a) => a.id === "T1")) await this.runTests(); // straight away; a pass closes T1
+    const moved = this.checkoutChange(snap, `${peer}'s Turn`);
+    if (moved) await this.escalate(moved);
+    if (t.reply.end === "ESCALATE") await this.escalate(`${peer}: ${t.reply.reason}`);
   }
 
   async finish(title: string, unseen = false): Promise<never> {
